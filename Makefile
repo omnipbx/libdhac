@@ -23,7 +23,7 @@ OBJS = $(SRCS:.c=.o)
 TESTS = tests/test_crypto_wire tests/test_waterfill tests/test_cluster_sim \
         tests/test_listener
 
-.PHONY: all clean check install
+.PHONY: all clean check install force
 
 all: $(REALNAME) libdhac.a dhac.pc
 
@@ -39,11 +39,17 @@ $(REALNAME): $(OBJS) dhac.map
 libdhac.a: $(OBJS)
 	$(AR) rcs $@ $(OBJS)
 
-dhac.pc: dhac.pc.in
+# Always regenerate: PREFIX/LIBDIR/INCDIR may differ between `all`
+# (default /usr/local) and `install` (debian/rules passes /usr + multiarch).
+# Without the force prerequisite the file built by dh_auto_build would be
+# installed verbatim, baking /usr/local into the packaged dhac.pc.
+dhac.pc: force dhac.pc.in
 	sed -e 's|@PREFIX@|$(PREFIX)|g' \
 	    -e 's|@LIBDIR@|$(LIBDIR)|g' \
 	    -e 's|@INCDIR@|$(INCDIR)|g' \
 	    -e 's|@VERSION@|$(VERSION)|g' dhac.pc.in > $@
+
+force:
 
 # Tests link against the object files directly (no rpath games) and may use
 # the private header for white-box inspection.

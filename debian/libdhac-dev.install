@@ -1,0 +1,4 @@
+usr/lib/*/libdhac.so
+usr/lib/*/libdhac.a
+usr/lib/*/pkgconfig/dhac.pc
+usr/include/dhac/*.h

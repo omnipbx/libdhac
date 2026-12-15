@@ -1,0 +1,41 @@
+libdhac (1.0.0-7) unstable; urgency=medium
+
+  * observer: fix availability hysteresis. Derive missed intervals from the
+    elapsed age instead of counting engine ticks (which reached dead_misses
+    far too early), mark the subscriber unavailable after dead_misses and arm
+    the recovery counter so recover_pulses are required again.
+  * peer identity: never adopt the packet source address as peer->node_ip.
+    Unicast probes/replies and `status` keep the configured <member node-ip>
+    (spec 21.7); a source mismatch is counted in stats.ip_mismatch, and
+    dhac_ctx_reload() refreshes node_ip/hostname of existing peers.
+  * tests: test_listener hysteresis; test_cluster_sim config node_ip + ip_mismatch.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Sun, 14 Dec 2026 11:30:00 +0300
+
+libdhac (1.0.0-6) unstable; urgency=medium
+
+  * fix: a node leaving MAINTENANCE kept its stale (low) tenure and displaced
+    a working Master instead of returning to the tail of the seniority queue
+    (stand: node01 `maintenance off` displaced node07). Drop the tenure on
+    maintenance-off so the node is re-admitted at epoch + 1 (spec 7.1 rule 3).
+    Regression: test_cluster_sim `maintenance return`.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Sun, 14 Dec 2026 00:20:00 +0300
+
+libdhac (1.0.0-5) unstable; urgency=medium
+
+  * status/observability: add dhac_ctx_get_handshake() and
+    dhac_ctx_get_rejoin() getters and enrich dhac_peer_view_t with
+    last_ts_ms, hs_state, hs_ack and the LOAD/SESSIONS projection, so the
+    module CLI can restore the rich `handoff_cluster status` output.
+    No wire-format change.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Sat, 13 Dec 2026 23:50:00 +0300
+
+libdhac (1.0.0-4) unstable; urgency=medium
+
+  * Initial release: wire codec v3 (DEST v2), crypto, water-filling, config,
+    failure detector, deterministic roles, handshake, recovery markers,
+    observer mode. Deb: libdhac1 / libdhac-dev / libdhac-doc.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Sat, 13 Dec 2026 18:00:00 +0300

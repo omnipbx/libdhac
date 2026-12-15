@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCDIR@
+
+Name: dhac
+Description: Deterministic High Availability Cluster core (libdhac)
+Version: @VERSION@
+Libs: -L${libdir} -ldhac
+Cflags: -I${includedir}

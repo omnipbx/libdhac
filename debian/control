@@ -1,0 +1,44 @@
+Source: libdhac
+Section: libs
+Priority: optional
+Maintainer: OmniPBX Maintainers <maintainers@omnipbx.example>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.0
+Rules-Requires-Root: no
+Homepage: https://example.invalid/libdhac
+
+Package: libdhac1
+Architecture: any
+Multi-Arch: same
+Section: libs
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Deterministic High Availability Cluster core (runtime)
+ libdhac is a self-contained, host-framework-agnostic cluster core: a binary
+ protocol codec (v3, DEST v2), deterministic role assignment, a failure
+ detector with anti-flapping, recovery markers / rejoin gate, integer weighted
+ water-filling quota and an observer mode with hysteresis.
+ .
+ This package contains the shared library libdhac.so.1.
+
+Package: libdhac-dev
+Architecture: any
+Multi-Arch: same
+Section: libdevel
+Depends: libdhac1 (= ${binary:Version}), ${misc:Depends}
+Description: Deterministic High Availability Cluster core (development)
+ libdhac is a self-contained, host-framework-agnostic cluster core.
+ .
+ This package contains the public headers, the static library, the unversioned
+ shared library symlink and the pkg-config file (dhac.pc) for building hosts
+ that embed libdhac (FreeSWITCH adapter, Kamailio module, simulators).
+
+Package: libdhac-doc
+Architecture: all
+Multi-Arch: foreign
+Section: doc
+Depends: ${misc:Depends}
+Description: Deterministic High Availability Cluster core (documentation)
+ libdhac is a self-contained, host-framework-agnostic cluster core.
+ .
+ This package contains the developer documentation: integration guide, wire
+ format reference and porting guide.

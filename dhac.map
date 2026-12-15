@@ -1,0 +1,65 @@
+/* libdhac -- linker version script.
+ *
+ * Exports ONLY the public API declared in include/dhac.h and the public
+ * codec/crypto/waterfill headers. Internal helpers are local.
+ *
+ * SPDX-License-Identifier: MPL-1.1
+ */
+DHAC_1.0 {
+	global:
+		/* lifecycle / engine (dhac.h) */
+		dhac_config_init_defaults;
+		dhac_config_validate;
+		dhac_ctx_create;
+		dhac_ctx_destroy;
+		dhac_ctx_reload;
+		dhac_engine_on_packet;
+		dhac_engine_tick;
+		dhac_ctx_set_maintenance;
+		dhac_ctx_set_safe_mode;
+		dhac_ctx_get_state;
+		dhac_ctx_get_epoch;
+		dhac_ctx_get_tenure;
+		dhac_ctx_get_alive_count;
+		dhac_ctx_is_quorum_ok;
+		dhac_ctx_get_cfg_hash;
+		dhac_ctx_get_assignment_hash;
+		dhac_ctx_get_stats;
+		dhac_ctx_get_peers;
+		dhac_ctx_get_handshake;
+		dhac_ctx_get_rejoin;
+
+		/* wire codec (dhac_wire.h) */
+		dhac_uuid_normalize;
+		dhac_uuid_node_id;
+		dhac_crc16_ccitt;
+		dhac_msg_type_known;
+		dhac_pulse_err2str;
+		dhac_msg_type2str;
+		dhac_tlv_builder_init;
+		dhac_tlv_add;
+		dhac_tlv_add_u8;
+		dhac_tlv_add_u16;
+		dhac_tlv_add_u32;
+		dhac_tlv_add_load;
+		dhac_tlv_add_dest;
+		dhac_tlv_add_cfg_hash;
+		dhac_tlv_add_caps;
+		dhac_tlv_add_tenure_vector;
+		dhac_pulse_encode;
+		dhac_pulse_verify;
+		dhac_pulse_decode;
+
+		/* crypto (dhac_crypto.h) */
+		dhac_sha256;
+		dhac_hmac_sha256;
+		dhac_hex_encode;
+		dhac_hex_decode;
+		dhac_ct_memcmp;
+
+		/* water-filling (dhac_waterfill.h) */
+		dhac_waterfill;
+
+	local:
+		*;
+};

@@ -1,0 +1,17 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) all
+	$(MAKE) check
+
+override_dh_auto_install:
+	$(MAKE) install DESTDIR=$(CURDIR)/debian/tmp PREFIX=/usr \
+		LIBDIR=/usr/lib/$(DEB_HOST_MULTIARCH) INCDIR=/usr/include/dhac
+	install -d $(CURDIR)/debian/tmp/usr/share/doc/libdhac-doc
+	cp -a docs/. $(CURDIR)/debian/tmp/usr/share/doc/libdhac-doc/
+	cp -a README.md $(CURDIR)/debian/tmp/usr/share/doc/libdhac-doc/

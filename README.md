@@ -93,4 +93,4 @@ See `docs/integration.md`, `docs/wire-format.md` and `docs/porting-guide.md`.
 
 ## License
 
-MPL-1.1.
+MPL-2.0.

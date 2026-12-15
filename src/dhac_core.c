@@ -1,5 +1,6 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_core.c -- the single-threaded state machine:
  *   - deterministic role assignment (tenure queue)
@@ -13,7 +14,10 @@
  * liveness) and now_wall_ms (wall clock, for the wire `ts` field). No global
  * state, no threads, no host framework.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_internal.h"

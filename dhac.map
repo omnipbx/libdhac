@@ -1,9 +1,13 @@
 /* libdhac -- linker version script.
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * Exports ONLY the public API declared in include/dhac.h and the public
  * codec/crypto/waterfill headers. Internal helpers are local.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 DHAC_1.0 {
 	global:

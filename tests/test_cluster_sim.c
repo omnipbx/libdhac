@@ -1,5 +1,6 @@
 /*
  * libdhac -- test_cluster_sim
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * In-memory cluster simulator: 8 MEMBER nodes + 1 OBSERVER node in a single
  * process, with a virtual network and a virtual clock. Exercises:
@@ -10,7 +11,10 @@
  *
  * White-box: includes the private header to inspect the peer tables.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_internal.h"

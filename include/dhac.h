@@ -1,5 +1,6 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac.h -- public API: configuration, context, callbacks, engine, diagnostics.
  *
@@ -19,7 +20,10 @@
  *   4. The library is NOT thread-safe (single-threaded state machine). The
  *      host must serialize all calls for one dhac_ctx_t with its own lock.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #ifndef _DHAC_H_

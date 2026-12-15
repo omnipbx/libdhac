@@ -1,5 +1,6 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_wire.c -- binary protocol v3 codec (spec 21)
  *
@@ -8,7 +9,10 @@
  * proxies. No C structures on the wire, big-endian, bounds-checked cursor,
  * verify-before-parse.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_wire.h"

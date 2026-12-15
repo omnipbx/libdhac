@@ -1,5 +1,6 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_wire.h -- binary protocol v3 (spec 21) for the cluster
  *
@@ -9,7 +10,10 @@
  * any host framework (only dhac_crypto.h + libc) so it can be unit-tested
  * standalone and reused by external proxies (Kamailio, balancers).
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #ifndef _DHAC_WIRE_H_

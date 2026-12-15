@@ -1,12 +1,16 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_waterfill.c -- pure integer weighted water-filling (formulaV2)
  *
  * Deterministic on any node: same inputs -> same allocation map. The caller
  * pre-sorts nodes[] by node_id so the remainder tie-break is stable.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_waterfill.h"

@@ -1,9 +1,13 @@
 /*
  * libdhac -- test_waterfill
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * Unit tests for the pure integer weighted water-filling (formulaV2).
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_waterfill.h"

@@ -1,12 +1,16 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_crypto.c -- self-contained SHA-256 / HMAC-SHA256
  *
  * Minimal, dependency-free implementation used for heartbeat authentication.
  * Based on the public-domain SHA-256 reference algorithm (FIPS 180-4).
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_crypto.h"

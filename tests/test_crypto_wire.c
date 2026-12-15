@@ -1,11 +1,15 @@
 /*
  * libdhac -- test_crypto_wire
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * Golden-vector regression for the wire codec v3 (DEST v2) and HMAC, plus
  * identity/CRC checks. Byte-for-byte fixed so any accidental change of the
  * wire format breaks the build.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_wire.h"

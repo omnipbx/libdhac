@@ -15,3 +15,4 @@ override_dh_auto_install:
 	install -d $(CURDIR)/debian/tmp/usr/share/doc/libdhac-doc
 	cp -a docs/. $(CURDIR)/debian/tmp/usr/share/doc/libdhac-doc/
 	cp -a README.md $(CURDIR)/debian/tmp/usr/share/doc/libdhac-doc/
+	cp -a LICENSE $(CURDIR)/debian/tmp/usr/share/doc/libdhac-doc/

@@ -1,5 +1,6 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_config.c -- configuration defaults/validation, identity derivation,
  * CFG_HASH and HMAC key derivation.
@@ -8,7 +9,10 @@
  * reference cluster module byte-for-byte so nodes running libdhac compute the
  * same cfg_hash and HMAC keys as nodes running the legacy module.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac_internal.h"

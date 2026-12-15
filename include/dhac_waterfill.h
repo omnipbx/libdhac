@@ -1,5 +1,6 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_waterfill.h -- pure integer weighted water-filling (formulaV2)
  *
@@ -7,7 +8,10 @@
  * plain integer function so it can be unit-tested standalone. Deterministic
  * on any node: same inputs -> same allocation map.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #ifndef _DHAC_WATERFILL_H_

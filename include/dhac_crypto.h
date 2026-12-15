@@ -1,5 +1,6 @@
 /*
  * libdhac -- Deterministic High Availability Cluster
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * dhac_crypto.h -- self-contained SHA-256 / HMAC-SHA256
  *
@@ -7,7 +8,10 @@
  * used to authenticate heartbeat pulses and to derive the per-group key
  * from the security key + group name. Pure C99 + libc only.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #ifndef _DHAC_CRYPTO_H_

@@ -1,5 +1,6 @@
 /*
  * libdhac -- test_listener
+ * Copyright (C) 2026, Filippov Anatoliy <error.email@mail.ru>
  *
  * Verifies the listen-only observer mode used by the Kamailio/balancer side
  * when FreeSWITCH enables its <proxy> profile:
@@ -9,7 +10,10 @@
  *   - a foreign group_id is dropped (pre-filter);
  *   - a MEMBER without send_udp is rejected.
  *
- * SPDX-License-Identifier: MPL-1.1
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * SPDX-License-Identifier: MPL-2.0
  */
 
 #include "dhac.h"

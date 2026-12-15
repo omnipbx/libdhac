@@ -58,6 +58,11 @@ static uint32_t g_node_id[NTOT];
 static int g_obs_avail[NTOT];
 static int g_obs_seen[NTOT];
 
+/* failover (session-transfer) capture */
+static int g_failover_seen = 0;
+static int g_failover_single = 0;
+static char g_failover_single_uuid[64];
+
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
 	if (!(cond)) { printf("FAIL: %s\n", msg); g_fail++; } \
@@ -130,6 +135,25 @@ static void cb_event(void *ud, const dhac_event_t *ev)
 {
 	(void)ud;
 	(void)ev;
+}
+
+static void cb_failover(void *ud, const char *dead_uuid,
+						const dhac_redist_result_t *r)
+{
+	(void)ud;
+	(void)dead_uuid;
+	if (!r) {
+		return;
+	}
+	g_failover_seen++;
+	if (r->single) {
+		g_failover_single++;
+		if (r->single_uuid[0]) {
+			strncpy(g_failover_single_uuid, r->single_uuid,
+					sizeof(g_failover_single_uuid) - 1);
+			g_failover_single_uuid[sizeof(g_failover_single_uuid) - 1] = '\0';
+		}
+	}
 }
 
 static void cb_telemetry(void *ud, const char *uuid, uint32_t peer_id,
@@ -618,6 +642,109 @@ static void test_maintenance_return(void)
 	CHECK(changed == 0, "maint: returning node does not displace a working Master");
 }
 
+/* ---- quarantine: visible in the map, never votes, no slot -------------- */
+static void test_quarantine_no_vote(void)
+{
+	dhac_config_t cfg;
+	dhac_callbacks_t cbs;
+	int i, masters = 0, slaves = 0, tries;
+	int victim = -1;
+	dhac_peer_view_t pv[DHAC_MAX_NODES];
+	int n, k, seen_quar = 0;
+
+	for (i = 0; i < NTOT; i++) {
+		if (g_ctx[i]) {
+			dhac_ctx_destroy(g_ctx[i]);
+			g_ctx[i] = NULL;
+		}
+	}
+	memset(g_paused, 0, sizeof(g_paused));
+	memset(g_obs_avail, 0, sizeof(g_obs_avail));
+	memset(g_obs_seen, 0, sizeof(g_obs_seen));
+	g_now = 0;
+	g_qn = 0;
+
+	memset(&cbs, 0, sizeof(cbs));
+	cbs.send_udp = cb_send;
+	cbs.log = cb_log;
+	cbs.on_event = cb_event;
+	cbs.get_local_metrics = cb_metrics;
+	cbs.get_local_endpoints = cb_endpoints;
+	cbs.on_peer_telemetry = cb_telemetry;
+
+	for (i = 0; i < NMEM; i++) {
+		char err[256];
+
+		fill_member_cfg(&cfg, i);
+		g_ctx[i] = dhac_ctx_create(&cfg, &cbs, &g_info[i], err, sizeof(err));
+		CHECK(g_ctx[i] != NULL, "quar: create member context");
+		if (!g_ctx[i]) {
+			return;
+		}
+	}
+
+	tries = 0;
+	do {
+		run_ms(500);
+		count_roles(&masters, &slaves);
+		tries++;
+	} while ((masters != 6 || slaves != 2) && tries < 60);
+	CHECK(masters == 6 && slaves == 2, "quar: cold start 6M+2S");
+
+	/* quarantine a SLAVE so the MASTER count is not disturbed */
+	for (i = 0; i < NMEM; i++) {
+		if (dhac_ctx_get_state(g_ctx[i]) == DHAC_STATE_SLAVE) {
+			victim = i;
+			break;
+		}
+	}
+	CHECK(victim >= 0, "quar: found a SLAVE to quarantine");
+	if (victim < 0) {
+		return;
+	}
+
+	dhac_ctx_set_quarantine(g_ctx[victim], 1, "test");
+	tries = 0;
+	do {
+		run_ms(500);
+		count_roles(&masters, &slaves);
+		tries++;
+	} while (dhac_ctx_get_state(g_ctx[victim]) != DHAC_STATE_QUARANTINE &&
+			 tries < 60);
+
+	CHECK(dhac_ctx_get_state(g_ctx[victim]) == DHAC_STATE_QUARANTINE,
+		  "quar: node enters QUARANTINE");
+	/* the quarantined node takes no slot: 6 MASTER + 1 SLAVE remain */
+	CHECK(masters == 6 && slaves == 1, "quar: quarantined node occupies no slot");
+
+	/* peers still SEE it in the map, with role QUARANTINE */
+	{
+		int watcher = (victim == 0) ? 1 : 0;
+
+		n = dhac_ctx_get_peers(g_ctx[watcher], pv, DHAC_MAX_NODES);
+		for (k = 0; k < n; k++) {
+			if (!strcmp(pv[k].node_uuid, g_uuid[victim]) &&
+				pv[k].role == DHAC_STATE_QUARANTINE) {
+				seen_quar = 1;
+			}
+		}
+	}
+	CHECK(seen_quar, "quar: peers see role=QUARANTINE in the map");
+
+	/* release: back into service */
+	dhac_ctx_set_quarantine(g_ctx[victim], 0, NULL);
+	tries = 0;
+	do {
+		run_ms(500);
+		count_roles(&masters, &slaves);
+		tries++;
+	} while (dhac_ctx_get_state(g_ctx[victim]) == DHAC_STATE_QUARANTINE &&
+			 tries < 60);
+	CHECK(dhac_ctx_get_state(g_ctx[victim]) != DHAC_STATE_QUARANTINE,
+		  "quar: node leaves QUARANTINE after off");
+	CHECK(masters == 6 && slaves == 2, "quar: back to 6M+2S after release");
+}
+
 int main(void)
 {
 	dhac_config_t cfg;
@@ -637,6 +764,7 @@ int main(void)
 	cbs.get_local_metrics = cb_metrics;
 	cbs.get_local_endpoints = cb_endpoints;
 	cbs.on_peer_telemetry = cb_telemetry;
+	cbs.on_failover_consider = cb_failover;
 
 	for (i = 0; i < NTOT; i++) {
 		char norm[65];
@@ -769,6 +897,10 @@ int main(void)
 	{
 		int victim = -1;
 
+		g_failover_seen = 0;
+		g_failover_single = 0;
+		g_failover_single_uuid[0] = '\0';
+
 		for (i = 0; i < NMEM; i++) {
 			if (dhac_ctx_get_state(g_ctx[i]) == DHAC_STATE_MASTER && i != 3) {
 				victim = i;
@@ -801,6 +933,13 @@ int main(void)
 			CHECK(dc >= 1, "failed MASTER is declared DEAD by peers");
 			/* 7 serving nodes -> 6 MASTER + 1 SLAVE */
 			CHECK(mm == 6 && ss == 1, "promotion restores 6 MASTER + 1 SLAVE over 7 nodes");
+			printf("failover: seen=%d single=%d owner=%s\n",
+				   g_failover_seen, g_failover_single,
+				   g_failover_single_uuid[0] ? g_failover_single_uuid : "-");
+			/* Case A: the refilled slot is taken by ONE node (the promoted
+			 * MASTER); every node computes single=1 with the same owner. */
+			CHECK(g_failover_single >= 1,
+				  "Case A: refilled slot -> single owner (promoted MASTER)");
 		}
 	}
 
@@ -812,6 +951,9 @@ int main(void)
 
 	/* ---- maintenance return ------------------------------------------- */
 	test_maintenance_return();
+
+	/* ---- quarantine: visible, no vote, no slot ------------------------- */
+	test_quarantine_no_vote();
 
 	for (i = 0; i < NTOT; i++) {
 		dhac_ctx_destroy(g_ctx[i]);

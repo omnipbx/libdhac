@@ -172,7 +172,9 @@ typedef enum {
 	DHAC_EV_RECOVERYS_FROM,
 	DHAC_EV_RECOVERY_FINISH,
 	DHAC_EV_REJOIN,
-	DHAC_EV_REDISTRIBUTION
+	DHAC_EV_REDISTRIBUTION,
+	DHAC_EV_QUARANTINE_ON,
+	DHAC_EV_QUARANTINE_OFF
 } dhac_event_type_t;
 
 typedef struct dhac_event {
@@ -282,6 +284,16 @@ typedef struct dhac_config {
 	/* group members (last field of the base ABI v1.0) */
 	dhac_member_cfg_t members[DHAC_MAX_NODES];
 	int               member_count;
+
+	/*
+	 * v1.1+ observer multicast (appended AFTER member_count so the base ABI
+	 * v1.0 size, DHAC_CONFIG_V1_0_SIZE, is preserved). When
+	 * observer_multicast_address is set and observer_unicast_only is 0,
+	 * OBSERVER_STATE is also sent to that group address.
+	 */
+	int  observer_unicast_only;
+	char observer_multicast_address[64];
+	int  observer_ttl;
 } dhac_config_t;
 
 /*
@@ -444,6 +456,8 @@ void dhac_engine_tick(dhac_ctx_t *ctx, uint64_t now_mono_ms, uint64_t now_wall_m
 
 /* Park the node (maintenance intent) and force SAFE_MODE */
 void dhac_ctx_set_maintenance(dhac_ctx_t *ctx, int intent);
+/* Manual quarantine: visible in the map, never votes. intent 0 releases. */
+void dhac_ctx_set_quarantine(dhac_ctx_t *ctx, int intent, const char *reason);
 void dhac_ctx_set_safe_mode(dhac_ctx_t *ctx, const char *reason);
 
 /* Getters for CLI status / RPC / monitoring */

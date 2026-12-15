@@ -98,6 +98,7 @@
 #define DHAC_DEST_F_MAINTENANCE 0x02
 #define DHAC_DEST_F_QUARANTINE  0x04
 #define DHAC_DEST_F_BACKUP      0x08
+#define DHAC_DEST_F_FAILOVER    0x10   /* node promoted SLAVE->MASTER to refill a dead/parked MASTER slot */
 
 /* ---- CAPS bits --------------------------------------------------------- */
 

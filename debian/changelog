@@ -1,3 +1,24 @@
+libdhac (1.0.0-8) unstable; urgency=medium
+
+  * quarantine: new dhac_ctx_set_quarantine() and DHAC_EV_QUARANTINE_ON/OFF.
+    A QUARANTINE node stays VISIBLE in the map (uuid:QUARANTINE:0; no MASTER
+    slot) but never votes -- hs_count_acks() and the handshake getter skip it.
+    Roles are now computed from a parked role-code (0/MAINTENANCE/QUARANTINE).
+  * session transfer (spec 10/11): dhac_formula_quota() now picks the whole
+    slot for the promoted (max-tenure) MASTER when the slot was refilled
+    (Case A, single, no race), and otherwise applies redistribute-threshold
+    relative to self.safe_capacity with PRIORITY over formulaV2 (Case B,
+    multi); several MASTERs may take the whole slot and race -- ht's
+    self-guarding claim arbitrates.
+  * triggers: on_pulse() latches a MASTER->MAINTENANCE/QUARANTINE transition
+    (maint_recovery_needed); mk_declare_tick() handles DEAD/MAINTENANCE/
+    QUARANTINE uniformly and derives the marker type from redist.single.
+  * observer: DEST flags MAINTENANCE|QUARANTINE|DRAIN are emitted (bitmask)
+    and pushed immediately on intent change; new DHAC_DEST_F_FAILOVER bit.
+  * dhac_ctx_set_maintenance() now emits OBSERVER_STATE at once.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Mon, 15 Dec 2026 10:30:00 +0300
+
 libdhac (1.0.0-7) unstable; urgency=medium
 
   * observer: fix availability hysteresis. Derive missed intervals from the

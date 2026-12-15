@@ -113,7 +113,7 @@ void dhac_view_hash(const char uuids[][64], int count, char out[DHAC_HASH_HEX_LE
 void dhac_hash_hex_to_bin(const char *hex, uint8_t out[8]);
 void dhac_hash_bin_to_hex(const uint8_t bin[8], char out[DHAC_HASH_HEX_LEN]);
 void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
-						const uint8_t *maint, int desired_masters,
+						const uint8_t *parked, int desired_masters,
 						int count, dhac_assignment_t *out);
 uint32_t dhac_epoch_decide(uint32_t local, uint32_t max_peer, uint32_t adopted,
 						   int found, int masters_changed);
@@ -183,6 +183,7 @@ typedef struct dhac_peer {
 	int flap_recovery_needed;
 
 	int maint_recovery_needed;
+	int quarantine_recovery_needed;
 
 	uint32_t hs_state;
 	char hs_assignment[DHAC_HASH_HEX_LEN];
@@ -260,6 +261,10 @@ struct dhac_ctx {
 	int maint_intent;
 	int maint_exit_reset;
 	uint64_t maint_exit_ms;
+
+	/* quarantine (manual, spec QUARANTINE): visible in the map, never votes */
+	int quarantine_intent;
+	char quarantine_reason[128];
 
 	/* local metrics */
 	uint8_t load_idle_pct;

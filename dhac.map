@@ -16,6 +16,7 @@ DHAC_1.0 {
 		dhac_engine_on_packet;
 		dhac_engine_tick;
 		dhac_ctx_set_maintenance;
+		dhac_ctx_set_quarantine;
 		dhac_ctx_set_safe_mode;
 		dhac_ctx_get_state;
 		dhac_ctx_get_epoch;

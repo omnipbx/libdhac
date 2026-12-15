@@ -173,6 +173,10 @@ void dhac_config_init_defaults(dhac_config_t *c)
 	c->observer.dead_misses = DHAC_DEF_OBSERVER_DEAD_MISSES;
 	c->observer.recover_pulses = DHAC_DEF_OBSERVER_RECOVER_PULSES;
 	c->observer.target_count = 0;
+
+	c->observer_unicast_only = 1;
+	c->observer_multicast_address[0] = '\0';
+	c->observer_ttl = 1;
 }
 
 /* ------------------------------------------------------------------------- */

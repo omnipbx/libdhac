@@ -105,7 +105,7 @@ void dhac_hash_bin_to_hex(const uint8_t bin[8], char out[DHAC_HASH_HEX_LEN])
 typedef struct dhac_role_item {
 	char uuid[64];
 	uint32_t tenure;
-	uint8_t maint;
+	uint8_t parked;   /* 0 = active; else parked role (MAINTENANCE / QUARANTINE) */
 } dhac_role_item_t;
 
 static int role_cmp(const void *a, const void *b)
@@ -120,7 +120,7 @@ static int role_cmp(const void *a, const void *b)
 }
 
 void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
-						const uint8_t *maint, int desired_masters,
+						const uint8_t *parked, int desired_masters,
 						int count, dhac_assignment_t *out)
 {
 	dhac_role_item_t items[DHAC_MAX_NODES];
@@ -129,7 +129,7 @@ void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
 	char buf[DHAC_MAX_NODES * 96];
 	size_t used = 0;
 	int masters;
-	int maint_count = 0;
+	int parked_count = 0;
 	int placed = 0;
 	int i;
 
@@ -144,9 +144,9 @@ void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
 	for (i = 0; i < count; i++) {
 		dhac_strlcpy(items[i].uuid, uuids[i], sizeof(items[i].uuid));
 		items[i].tenure = tenure ? tenure[i] : 0;
-		items[i].maint = (maint && maint[i]) ? 1 : 0;
-		if (items[i].maint) {
-			maint_count++;
+		items[i].parked = (parked && parked[i]) ? parked[i] : 0;
+		if (items[i].parked) {
+			parked_count++;
 		}
 	}
 	qsort(items, (size_t)count, sizeof(items[0]), role_cmp);
@@ -155,8 +155,8 @@ void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
 	if (masters < 0) {
 		masters = 0;
 	}
-	if (masters > count - maint_count) {
-		masters = count - maint_count;
+	if (masters > count - parked_count) {
+		masters = count - parked_count;
 	}
 	if (masters < 0) {
 		masters = 0;
@@ -166,8 +166,8 @@ void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
 	for (i = 0; i < count; i++) {
 		dhac_strlcpy(out->uuid[i], items[i].uuid, sizeof(out->uuid[i]));
 		out->tenure[i] = items[i].tenure;
-		if (items[i].maint) {
-			out->role[i] = DHAC_STATE_MAINTENANCE;
+		if (items[i].parked) {
+			out->role[i] = (dhac_state_t)items[i].parked;
 		} else {
 			out->role[i] = (placed < masters) ? DHAC_STATE_MASTER : DHAC_STATE_SLAVE;
 			placed++;
@@ -176,7 +176,8 @@ void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
 
 	memset(buf, 0, sizeof(buf));
 	for (i = 0; i < count && used + 96 < sizeof(buf); i++) {
-		uint32_t t = (out->role[i] == DHAC_STATE_MAINTENANCE) ? 0u : out->tenure[i];
+		uint32_t t = (out->role[i] == DHAC_STATE_MASTER ||
+					  out->role[i] == DHAC_STATE_SLAVE) ? out->tenure[i] : 0u;
 		int n = snprintf(buf + used, sizeof(buf) - used, "%s:%s:%u;",
 						 out->uuid[i], dhac_state2str(out->role[i]), t);
 		if (n < 0) {
@@ -429,6 +430,16 @@ static void send_to_observers(dhac_ctx_t *ctx, const uint8_t *buf, size_t len)
 	if (!ctx->cbs.send_udp) {
 		return;
 	}
+	/*
+	 * Multicast observer profile: when a group address is configured and the
+	 * profile is not unicast-only, publish to that address on the observer
+	 * channel (the host callback owns the actual socket / TTL).
+	 */
+	if (!ctx->cfg.observer_unicast_only &&
+		!DHAC_ZSTR(ctx->cfg.observer_multicast_address)) {
+		ctx->cbs.send_udp(ctx->ud, 1, ctx->cfg.observer_multicast_address,
+						  ctx->cfg.observer.port, buf, len);
+	}
 	for (i = 0; i < ctx->cfg.observer.target_count; i++) {
 		const dhac_observer_target_cfg_t *t = &ctx->cfg.observer.targets[i];
 		uint16_t port;
@@ -456,7 +467,8 @@ static void dhac_set_state(dhac_ctx_t *ctx, dhac_state_t new_state,
 	old_state = ctx->state;
 	ctx->state = new_state;
 
-	if (new_state == DHAC_STATE_MAINTENANCE) {
+	if (new_state == DHAC_STATE_MAINTENANCE ||
+		new_state == DHAC_STATE_QUARANTINE) {
 		ctx->tenure = 0;
 	}
 
@@ -717,7 +729,8 @@ static void hs_collect_local(dhac_ctx_t *ctx, char view[][64],
 
 	dhac_strlcpy(view[n], ctx->self_uuid, 64);
 	vten[n] = ctx->tenure ? ctx->tenure : assigned;
-	vmaint[n] = ctx->maint_intent ? 1 : 0;
+	vmaint[n] = ctx->quarantine_intent ? (uint8_t)DHAC_STATE_QUARANTINE :
+		(ctx->maint_intent ? (uint8_t)DHAC_STATE_MAINTENANCE : 0);
 	n++;
 
 	for (i = 0; i < ctx->peer_count; i++) {
@@ -732,7 +745,9 @@ static void hs_collect_local(dhac_ctx_t *ctx, char view[][64],
 		if (n < DHAC_MAX_NODES) {
 			dhac_strlcpy(view[n], peer->node_uuid, 64);
 			vten[n] = peer->tenure ? peer->tenure : assigned;
-			vmaint[n] = (peer->role == DHAC_STATE_MAINTENANCE) ? 1 : 0;
+			vmaint[n] = (peer->role == DHAC_STATE_MAINTENANCE ||
+						 peer->role == DHAC_STATE_QUARANTINE) ?
+				(uint8_t)peer->role : 0;
 			n++;
 		}
 	}
@@ -764,6 +779,14 @@ static int hs_count_acks(dhac_ctx_t *ctx, const char *hash)
 	for (i = 0; i < ctx->peer_count; i++) {
 		dhac_peer_t *peer = &ctx->peers[i];
 
+		/*
+		 * A QUARANTINE node is VISIBLE in the map but MUST NOT vote: its ack
+		 * does not count toward the majority. MAINTENANCE, by contrast, keeps
+		 * pulsing and voting (spec 7.2).
+		 */
+		if (peer->role == DHAC_STATE_QUARANTINE) {
+			continue;
+		}
 		if (peer->alive && !strcmp(peer->hs_ack, hash)) {
 			acks++;
 		}
@@ -856,7 +879,9 @@ static void hs_tick(dhac_ctx_t *ctx)
 
 	if (!dhac_quorum_ok(ctx)) {
 		ctx->hs.state = 2;
-		if (ctx->maint_intent) {
+		if (ctx->quarantine_intent) {
+			dhac_set_state(ctx, DHAC_STATE_QUARANTINE, assignment.hash);
+		} else if (ctx->maint_intent) {
 			dhac_set_state(ctx, DHAC_STATE_MAINTENANCE, assignment.hash);
 		}
 		return;
@@ -867,7 +892,17 @@ static void hs_tick(dhac_ctx_t *ctx)
 
 	if (acks < majority) {
 		ctx->hs.state = 2;
-		if (ctx->maint_intent) {
+		/*
+		 * A parked node (QUARANTINE / MAINTENANCE) must publish its parked
+		 * role even before the map converges: it does not vote, so its own
+		 * ack is not required for the majority, but its PULSE is what makes
+		 * the other nodes include it as parked. Falling through to
+		 * PROPOSED_SLAVE would publish an ACTIVE role instead and the cluster
+		 * would never converge on the parked map.
+		 */
+		if (ctx->quarantine_intent) {
+			dhac_set_state(ctx, DHAC_STATE_QUARANTINE, assignment.hash);
+		} else if (ctx->maint_intent) {
 			dhac_set_state(ctx, DHAC_STATE_MAINTENANCE, assignment.hash);
 		} else if (ctx->hs.committed_role != DHAC_STATE_UNKNOWN &&
 			my_role == ctx->hs.committed_role) {
@@ -1117,9 +1152,83 @@ uint32_t dhac_formula_quota(dhac_ctx_t *ctx, const char *dead_uuid,
 	uint32_t R = lost_sessions;
 	int n, i;
 	uint32_t unalloc;
+	int live_masters = 0;
+	uint32_t self_cap = 0;
 
 	memset(out, 0, sizeof(*out));
 	out->total = R;
+
+	/* count live MASTERs (self + peers) for the Case A promotion test */
+	if (ctx->state == DHAC_STATE_MASTER) {
+		live_masters++;
+		self_cap = safe_capacity(ctx->load_session_limit, ctx->local_sessions);
+	}
+	for (i = 0; i < ctx->peer_count; i++) {
+		dhac_peer_t *p = &ctx->peers[i];
+
+		if (p->alive && !p->dead_declared && !p->flapping &&
+			p->role == DHAC_STATE_MASTER) {
+			live_masters++;
+		}
+	}
+
+	/*
+	 * Case A -- the slot was refilled by a promoted SLAVE (the live MASTER
+	 * count is back at desired_masters). The newest MASTER (max tenure, i.e.
+	 * the promoted node) takes the WHOLE slot; every other MASTER skips. The
+	 * choice is deterministic from the map (max tenure is a global fact), so
+	 * there is NO race: only the promoted node issues the takeover. Owner
+	 * selection deliberately ignores load (it may be unknown for the first
+	 * few pulses), because a full transfer needs no capacity estimate.
+	 */
+	if (ctx->cfg.desired_masters > 0 &&
+		live_masters >= ctx->cfg.desired_masters) {
+		const char *owner = NULL;
+		uint32_t best_ten = 0;
+		int have = 0;
+
+		if (ctx->state == DHAC_STATE_MASTER) {
+			owner = ctx->self_uuid;
+			best_ten = ctx->tenure;
+			have = 1;
+		}
+		for (i = 0; i < ctx->peer_count; i++) {
+			dhac_peer_t *p = &ctx->peers[i];
+
+			if (!p->alive || p->dead_declared || p->flapping) continue;
+			if (p->role != DHAC_STATE_MASTER) continue;
+			if (!strcmp(p->node_uuid, dead_uuid)) continue;
+			if (!have || p->tenure > best_ten) {
+				owner = p->node_uuid;
+				best_ten = p->tenure;
+				have = 1;
+			}
+		}
+		if (have) {
+			out->single = 1;
+			dhac_strlcpy(out->single_uuid, owner, sizeof(out->single_uuid));
+			out->quota_self = !strcmp(owner, ctx->self_uuid) ? R : 0;
+			out->unallocated = out->quota_self < R ? R - out->quota_self : 0;
+		}
+		return out->quota_self;
+	}
+
+	/*
+	 * Case B -- no free SLAVE to promote. Each MASTER decides on its own view.
+	 * redistribute-threshold has PRIORITY over formulaV2 and is evaluated
+	 * relative to THIS node's free capacity: if the dead master's sessions fit
+	 * under threshold% of self.safe_capacity, this node takes the whole slot.
+	 * Several nodes may reach the same decision -> they race, and ht's
+	 * self-guarding claim (switchs_uuid = source) arbitrates: first wins.
+	 */
+	if (ctx->state == DHAC_STATE_MASTER && self_cap > 0 &&
+		ctx->cfg.redistribute_threshold > 0 &&
+		(uint64_t)R * 100 <
+		(uint64_t)ctx->cfg.redistribute_threshold * (uint64_t)self_cap) {
+		out->quota_self = R;
+		out->unallocated = R > self_cap ? R - self_cap : 0;
+		return out->quota_self;
+	}
 
 	n = build_candidates(ctx, dead_uuid, cand, DHAC_MAX_NODES);
 	out->candidates = n;
@@ -1136,7 +1245,7 @@ uint32_t dhac_formula_quota(dhac_ctx_t *ctx, const char *dead_uuid,
 		return R;
 	}
 
-	/* single owner: exactly one candidate -> it takes the whole slot */
+	/* single candidate -> it takes the whole slot */
 	if (n == 1) {
 		out->single = 1;
 		dhac_strlcpy(out->single_uuid, cand[0].uuid, sizeof(out->single_uuid));
@@ -1174,12 +1283,22 @@ static void mk_declare_tick(dhac_ctx_t *ctx, const dhac_assignment_t *a)
 		uint32_t lost;
 		uint8_t type;
 
-		if (peer->maint_recovery_needed && peer->role == DHAC_STATE_MAINTENANCE) {
-			peer->maint_recovery_needed = 0;
-		} else if (!peer->mk_handled &&
-				   (peer->dead_declared || peer->flap_recovery_needed) &&
-				   peer->role == DHAC_STATE_MASTER) {
+		/*
+		 * One trigger path for every source of a lost MASTER slot:
+		 *   - DEAD / FLAPPING (peer->dead_declared / flap_recovery_needed);
+		 *   - a self-parked MASTER (MAINTENANCE);
+		 *   - a quarantined MASTER (QUARANTINE).
+		 * mk_handled latches the episode; fd_tick clears it once the peer is
+		 * active again, so a later park/restart triggers afresh.
+		 */
+		if (!peer->mk_handled &&
+			(peer->dead_declared || peer->flap_recovery_needed ||
+			 peer->maint_recovery_needed) &&
+			(peer->role == DHAC_STATE_MASTER ||
+			 peer->role == DHAC_STATE_MAINTENANCE ||
+			 peer->role == DHAC_STATE_QUARANTINE)) {
 			peer->mk_handled = 1;
+			peer->maint_recovery_needed = 0;
 		} else {
 			continue;
 		}
@@ -1191,8 +1310,8 @@ static void mk_declare_tick(dhac_ctx_t *ctx, const dhac_assignment_t *a)
 						redist.quota_self);
 
 		dhac_log(ctx, DHAC_LOG_NOTICE,
-				 "declaring recovery of dead MASTER %s (type=%s quota=%u total=%u)",
-				 peer->node_uuid,
+				 "declaring recovery of MASTER %s (role=%s type=%s quota=%u total=%u)",
+				 peer->node_uuid, dhac_state2str(peer->role),
 				 type == DHAC_TLV_RECOVERY_FROM ? "single" : "multi",
 				 redist.quota_self, redist.total);
 
@@ -1506,7 +1625,13 @@ static void send_observer_state(dhac_ctx_t *ctx)
 	size_t len;
 
 	if (!ctx->cfg.observer.enabled || ctx->cfg.observer.listen_only ||
-		!ctx->observer_key_set || ctx->cfg.observer.target_count == 0) {
+		!ctx->observer_key_set) {
+		return;
+	}
+	/* need at least one unicast target or a multicast group address */
+	if (ctx->cfg.observer.target_count == 0 &&
+		(ctx->cfg.observer_unicast_only ||
+		 DHAC_ZSTR(ctx->cfg.observer_multicast_address))) {
 		return;
 	}
 
@@ -1526,8 +1651,24 @@ static void send_observer_state(dhac_ctx_t *ctx)
 
 	memset(&d, 0, sizeof(d));
 	d.ver = 2;
-	d.flags = (ctx->state == DHAC_STATE_MAINTENANCE) ?
-		DHAC_DEST_F_MAINTENANCE : 0;
+	/*
+	 * Publish every non-active state to the PROXY so its dispatcher can be
+	 * rebuilt: MAINTENANCE / QUARANTINE are excluded from the active pool,
+	 * SAFE_MODE/DECLARED_HUNG are published as DRAIN. The intent flags are
+	 * OR-ed in too, so a `maintenance on` / `quarantine on` is visible at once,
+	 * even before the next handshake tick commits the new role.
+	 */
+	d.flags = 0;
+	if (ctx->state == DHAC_STATE_MAINTENANCE || ctx->maint_intent) {
+		d.flags |= DHAC_DEST_F_MAINTENANCE;
+	}
+	if (ctx->state == DHAC_STATE_QUARANTINE || ctx->quarantine_intent) {
+		d.flags |= DHAC_DEST_F_QUARANTINE;
+	}
+	if (ctx->state == DHAC_STATE_SAFE_MODE ||
+		ctx->state == DHAC_STATE_DECLARED_HUNG) {
+		d.flags |= DHAC_DEST_F_DRAIN;
+	}
 	d.setid = ctx->cfg.observer.setid;
 	d.interval = (uint32_t)ctx->cfg.observer.interval_ms;
 	if (ctx->cbs.get_local_endpoints) {
@@ -1753,6 +1894,19 @@ static void on_pulse(dhac_ctx_t *ctx, const dhac_pulse_t *p, const char *src_ip,
 	peer->node_id = p->f.node_id;
 	peer->prev_role = peer->role;
 	peer->role = dhac_state_from_byte(p->f.role);
+	/*
+	 * A live MASTER that parks itself (MAINTENANCE) or is quarantined must
+	 * trigger a session transfer exactly like a DEAD master (spec 7.2 rule 6,
+	 * QUARANTINE). The latch is cleared as soon as the peer is active again.
+	 */
+	if (peer->prev_role == DHAC_STATE_MASTER &&
+		(peer->role == DHAC_STATE_MAINTENANCE ||
+		 peer->role == DHAC_STATE_QUARANTINE)) {
+		peer->maint_recovery_needed = 1;
+	} else if (peer->role != DHAC_STATE_MAINTENANCE &&
+			   peer->role != DHAC_STATE_QUARANTINE) {
+		peer->maint_recovery_needed = 0;
+	}
 	peer->epoch = p->f.epoch;
 	peer->boot = p->f.boot_id;
 	peer->last_seq = p->f.seq;
@@ -2258,8 +2412,43 @@ void dhac_ctx_set_maintenance(dhac_ctx_t *ctx, int intent)
 		ctx->maint_exit_ms = ctx->now_mono_ms;
 	}
 	ctx->maint_intent = intent ? 1 : 0;
+	/*
+	 * Push the new intent to the observers at once so the PROXY rebuilds its
+	 * dispatcher without waiting for the next observer.interval_ms tick.
+	 */
+	send_observer_state(ctx);
 	dhac_fire_event(ctx, intent ? DHAC_EV_MAINTENANCE_ON : DHAC_EV_MAINTENANCE_OFF,
 					DHAC_STATE_UNKNOWN, DHAC_STATE_UNKNOWN, NULL, 0, "maintenance");
+}
+
+/*
+	* Manual quarantine (spec QUARANTINE): the node stays VISIBLE in the map (its
+	* uuid is part of the view with tenure=0, so it occupies no MASTER slot) but it
+	* MUST NOT vote -- see hs_count_acks(). Intent 1 parks the node; intent 0
+	* releases it back into STARTING (the engine re-admits it at the tail).
+	*/
+void dhac_ctx_set_quarantine(dhac_ctx_t *ctx, int intent, const char *reason)
+{
+	if (!ctx) {
+		return;
+	}
+	if (intent) {
+		ctx->quarantine_intent = 1;
+		dhac_strlcpy(ctx->quarantine_reason, reason ? reason : "-",
+					 sizeof(ctx->quarantine_reason));
+		ctx->tenure = 0;
+		dhac_set_state(ctx, DHAC_STATE_QUARANTINE, ctx->quarantine_reason);
+		send_observer_state(ctx);
+		dhac_fire_event(ctx, DHAC_EV_QUARANTINE_ON, DHAC_STATE_UNKNOWN,
+						DHAC_STATE_QUARANTINE, NULL, 0, ctx->quarantine_reason);
+	} else if (ctx->quarantine_intent) {
+		ctx->quarantine_intent = 0;
+		ctx->tenure = 0;
+		dhac_set_state(ctx, DHAC_STATE_STARTING, "quarantine-off");
+		send_observer_state(ctx);
+		dhac_fire_event(ctx, DHAC_EV_QUARANTINE_OFF, DHAC_STATE_UNKNOWN,
+						DHAC_STATE_STARTING, NULL, 0, "quarantine-off");
+	}
 }
 
 void dhac_ctx_set_safe_mode(dhac_ctx_t *ctx, const char *reason)
@@ -2424,6 +2613,9 @@ void dhac_ctx_get_handshake(const dhac_ctx_t *ctx, dhac_handshake_view_t *out)
 	for (i = 0; i < ctx->peer_count; i++) {
 		const dhac_peer_t *peer = &ctx->peers[i];
 
+		if (peer->role == DHAC_STATE_QUARANTINE) {
+			continue;   /* visible, but never counts as a vote */
+		}
 		if (peer->alive && !DHAC_ZSTR(peer->hs_ack) &&
 			!strcmp(peer->hs_ack, ctx->hs.assignment_hash)) {
 			acks++;

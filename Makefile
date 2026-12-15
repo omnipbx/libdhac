@@ -1,6 +1,6 @@
 # libdhac -- Deterministic High Availability Cluster
 #
-# SPDX-License-Identifier: MPL-1.1
+# SPDX-License-Identifier: MPL-2.0
 
 CC      ?= cc
 AR      ?= ar

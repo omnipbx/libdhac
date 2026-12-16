@@ -229,6 +229,8 @@ typedef struct dhac_obs_entry {
 	dhac_endpoint_t eps[DHAC_MAX_ENDPOINTS];
 	int      ep_count;
 	int      used;
+	uint32_t boot;       /* boot id of the last accepted packet (replay guard) */
+	uint32_t last_seq;   /* seq within that boot (replay guard)               */
 } dhac_obs_entry_t;
 
 /* ---- context ----------------------------------------------------------- */
@@ -333,10 +335,6 @@ struct dhac_ctx {
 
 /* ---- core engine (dhac_core.c) ----------------------------------------- */
 
-void dhac_core_on_pulse(dhac_ctx_t *ctx, const dhac_pulse_t *p, const char *src_ip,
-						uint64_t now_mono_ms);
-void dhac_core_tick(dhac_ctx_t *ctx, uint64_t now_mono_ms, uint64_t now_wall_ms);
-void dhac_core_observer_tick(dhac_ctx_t *ctx, uint64_t now_mono_ms);
 dhac_peer_t *dhac_peer_find(dhac_ctx_t *ctx, const char *uuid);
 dhac_peer_t *dhac_peer_find_id(dhac_ctx_t *ctx, uint32_t node_id);
 dhac_peer_t *dhac_peer_get(dhac_ctx_t *ctx, const char *uuid);

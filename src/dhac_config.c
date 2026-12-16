@@ -241,6 +241,30 @@ dhac_err_t dhac_config_validate(const dhac_config_t *c, char *err_buf, size_t er
 	if (c->failure_threshold < 0) {
 		return cfg_fail(err_buf, err_len, "failure_threshold < 0");
 	}
+	if (c->probe_count < 0) {
+		return cfg_fail(err_buf, err_len, "probe_count < 0");
+	}
+	if (c->probe_interval < 0) {
+		return cfg_fail(err_buf, err_len, "probe_interval < 0");
+	}
+	if (c->tick_interval < 0) {
+		return cfg_fail(err_buf, err_len, "tick_interval < 0");
+	}
+	if (c->anti_flapping < 0) {
+		return cfg_fail(err_buf, err_len, "anti_flapping < 0");
+	}
+	if (c->anti_flapping_threshold < 0) {
+		return cfg_fail(err_buf, err_len, "anti_flapping_threshold < 0");
+	}
+	if (c->flapping_hold < 0) {
+		return cfg_fail(err_buf, err_len, "flapping_hold < 0");
+	}
+	if (c->takeover_ttl < 0) {
+		return cfg_fail(err_buf, err_len, "takeover_ttl < 0");
+	}
+	if (c->skew_bound < 0) {
+		return cfg_fail(err_buf, err_len, "skew_bound < 0");
+	}
 	if (c->observer.dead_misses <= 0) {
 		return cfg_fail(err_buf, err_len, "observer.dead_misses must be > 0");
 	}
@@ -386,13 +410,31 @@ int dhac_config_compute_hash(const dhac_config_t *c, uint8_t out[8])
 /* Key derivation                                                            */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Wipe a stack buffer that held key material. The volatile pointer prevents
+ * the compiler from eliminating the stores (Dead Store Elimination), which a
+ * plain memset before a free/return would be subject to.
+ */
+static void secure_zero(void *ptr, size_t len)
+{
+	volatile uint8_t *p = (volatile uint8_t *)ptr;
+
+	while (len--) {
+		*p++ = 0;
+	}
+}
+
 void dhac_config_derive_keys(const dhac_config_t *c,
 							 uint8_t group_key[32], int *group_key_set,
 							 uint8_t observer_key[32], int *observer_key_set)
 {
 	const char *group = DHAC_ZSTR(c->group_name) ? "" : c->group_name;
-	char *material;
-	size_t len;
+	/*
+	 * Fixed maximum: security_key[128] + '|' + group_name[64] + the fd-params
+	 * suffix (~40) is < 320, so no heap allocation is needed (and the buffer
+	 * is wiped on the stack instead of via free()).
+	 */
+	char material[320];
 
 	if (group_key_set) {
 		*group_key_set = 0;
@@ -402,37 +444,26 @@ void dhac_config_derive_keys(const dhac_config_t *c,
 	}
 
 	if (!DHAC_ZSTR(c->security_key) && group_key && group_key_set) {
-		len = strlen(c->security_key) + 1 + strlen(group) + 64;
-		material = malloc(len + 1);
-		if (material) {
-			if (c->fd_params_in_key) {
-				snprintf(material, len + 1, "%s|%s|aft=%d|fh=%d|ti=%d",
-						 c->security_key, group, c->anti_flapping_threshold,
-						 c->flapping_hold, c->tick_interval);
-			} else {
-				snprintf(material, len + 1, "%s|%s", c->security_key, group);
-			}
-			dhac_sha256((const uint8_t *)material, strlen(material), group_key);
-			memset(material, 0, len + 1);
-			free(material);
-			*group_key_set = 1;
+		if (c->fd_params_in_key) {
+			snprintf(material, sizeof(material), "%s|%s|aft=%d|fh=%d|ti=%d",
+					 c->security_key, group, c->anti_flapping_threshold,
+					 c->flapping_hold, c->tick_interval);
+		} else {
+			snprintf(material, sizeof(material), "%s|%s", c->security_key, group);
 		}
+		dhac_sha256((const uint8_t *)material, strlen(material), group_key);
+		secure_zero(material, sizeof(material));
+		*group_key_set = 1;
 	}
 
 	/* the observer key is needed by emitters AND pure listeners: derive it
 	 * whenever a key is configured, independent of observer.enabled. */
 	if (!DHAC_ZSTR(c->observer.security_key) &&
 		observer_key && observer_key_set) {
-		len = strlen(c->observer.security_key) + 1 + strlen(group) +
-			strlen("|observer");
-		material = malloc(len + 1);
-		if (material) {
-			snprintf(material, len + 1, "%s|%s|observer",
-					 c->observer.security_key, group);
-			dhac_sha256((const uint8_t *)material, strlen(material), observer_key);
-			memset(material, 0, len + 1);
-			free(material);
-			*observer_key_set = 1;
-		}
+		snprintf(material, sizeof(material), "%s|%s|observer",
+				 c->observer.security_key, group);
+		dhac_sha256((const uint8_t *)material, strlen(material), observer_key);
+		secure_zero(material, sizeof(material));
+		*observer_key_set = 1;
 	}
 }

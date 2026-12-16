@@ -252,6 +252,15 @@ typedef struct dhac_pulse {
 
 	int has_recovery_finish;
 	dhac_recovery_finish_t recovery_finish;
+
+	/*
+	 * Experimental (app) TLV (tag 0x40). The payload is opaque host bytes; the
+	 * pointer aliases the decoded buffer and is valid only for the duration of
+	 * the on_app_tlv callback. First occurrence wins (duplicates are ignored).
+	 */
+	int has_app_tlv;
+	const uint8_t *app_tlv;
+	uint16_t app_tlv_len;
 } dhac_pulse_t;
 
 typedef enum dhac_pulse_err {

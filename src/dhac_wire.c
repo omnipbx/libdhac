@@ -502,7 +502,8 @@ dhac_pulse_err_t dhac_pulse_verify(const uint8_t *buf, size_t len,
 	}
 
 	ext = get_u16(buf + 54);
-	if ((size_t)ext + DHAC_PULSE_MIN_LEN > len) {
+	/* total_len == 56 + ext_len + 16, so this is a strict equality (matches decode) */
+	if ((size_t)ext + DHAC_PULSE_MIN_LEN != len) {
 		return DHAC_PULSE_E_LEN;
 	}
 
@@ -858,6 +859,14 @@ static dhac_pulse_err_t parse_tlv(dhac_pulse_t *p, const uint8_t *v, size_t len)
 				p->cmd_ack.cmd_id = get_u32(val);
 				p->cmd_ack.ts = get_u64(val + 4);
 				p->has_cmd_ack = 1;
+			}
+			break;
+		case DHAC_TLV_EXPERIMENTAL:
+			/* opaque host payload; keep the first occurrence only */
+			if (!p->has_app_tlv) {
+				p->app_tlv = val;
+				p->app_tlv_len = l;
+				p->has_app_tlv = 1;
 			}
 			break;
 		default:

@@ -1,3 +1,32 @@
+libdhac (1.0.0-9) unstable; urgency=medium
+
+  * quota: dhac_formula_quota() returns out->quota_self on the n==0 / n==1 and
+    final water-fill branches instead of leaving the caller's output undefined
+    (its return value is ignored by the single call site).
+  * failure detector: fd_tick() no longer clears peer->last_seq when declaring
+    a node DEAD; boot_id already guarantees uniqueness across restarts, so the
+    reset only masked reordering.
+  * wire: dhac_pulse_verify() requires total_len == len (strict, matching the
+    decoder); parse_tlv() now recognises DHAC_TLV_EXPERIMENTAL and surfaces the
+    first occurrence via dhac_pulse_t.has_app_tlv/app_tlv/app_tlv_len, delivered
+    to the new on_app_tlv callback.
+  * observer: replay guard on (boot_id, seq) and a wall-clock skew guard
+    (DHAC_PKT_DROP_DUP / DHAC_PKT_DROP_SKEW, stats.packets_dup/stale_ts); the
+    peer uuid is resolved from the configured member table by node_id so
+    telemetry no longer reports an empty identity.
+  * keys: dhac_config_derive_keys() derives on the stack and wipes the material
+    with a volatile secure_zero() instead of malloc/free.
+  * config: dhac_config_validate() rejects negative timers (probe_count,
+    probe_interval, tick_interval, anti_flapping, anti_flapping_threshold,
+    flapping_hold, takeover_ttl, skew_bound); dhac_ctx_reload() treats
+    observer_unicast_only/multicast_address/ttl and fd_params_in_key as
+    deferred (require a reload of the transport).
+  * internal: drop dead prototypes dhac_core_on_pulse/tick/observer_tick.
+  * tests: test_listener updated for the replay/skew guards (fresh seq per
+    pulse, packet ts tracks the local wall clock).
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Wed, 16 Dec 2026 11:00:00 +0300
+
 libdhac (1.0.0-8) unstable; urgency=medium
 
   * quarantine: new dhac_ctx_set_quarantine() and DHAC_EV_QUARANTINE_ON/OFF.

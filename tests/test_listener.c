@@ -97,10 +97,17 @@ int main(void)
 	f.seq = 1;
 	f.ts = 1000;
 	f.role = DHAC_STATE_MASTER;
-	CHECK(dhac_pulse_encode(pkt, sizeof(pkt), &f, NULL, 0, key, sizeof(key),
-							&len) == 0, "encode OBSERVER_STATE for the listener");
 
+	/*
+	 * Each pulse must carry a fresh seq: the listener applies a replay guard
+	 * (boot_id, seq), so two distinct packets are needed to reach
+	 * recover_pulses = 2. The packet ts tracks the local wall clock (NTP-synced
+	 * peers), otherwise the skew guard would drop it.
+	 */
 	for (i = 0; i < 2; i++) {
+		f.seq = (uint32_t)(i + 1);
+		CHECK(dhac_pulse_encode(pkt, sizeof(pkt), &f, NULL, 0, key, sizeof(key),
+								&len) == 0, "encode OBSERVER_STATE for the listener");
 		CHECK(dhac_engine_on_packet(ctx, 1, pkt, len, "10.0.0.1", 4096,
 									1000, 1000) == DHAC_PKT_ACCEPTED,
 			  "listener accepts OBSERVER_STATE");
@@ -134,6 +141,7 @@ int main(void)
 			  "peer marked unavailable after dead_misses intervals");
 
 		f.seq = 10;
+		f.ts = t;
 		dhac_pulse_encode(pkt, sizeof(pkt), &f, NULL, 0, key, sizeof(key), &len);
 		dhac_engine_on_packet(ctx, 1, pkt, len, "10.0.0.1", 4096, t, t);
 		dhac_engine_tick(ctx, t, t);
@@ -141,6 +149,7 @@ int main(void)
 			  "single packet does not restore availability (hysteresis)");
 
 		f.seq = 11;
+		f.ts = t;
 		dhac_pulse_encode(pkt, sizeof(pkt), &f, NULL, 0, key, sizeof(key), &len);
 		dhac_engine_on_packet(ctx, 1, pkt, len, "10.0.0.1", 4096, t, t);
 		dhac_engine_tick(ctx, t, t);

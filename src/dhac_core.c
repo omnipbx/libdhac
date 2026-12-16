@@ -646,11 +646,12 @@ static void fd_tick(dhac_ctx_t *ctx)
 			peer->dead_since_ms = now;
 			peer->tenure = 0;
 			/*
-			 * Forget the last sequence: a node that comes back (restart /
-			 * reload) restarts its counter at 1, so keeping the old high seq
-			 * would drop every returning pulse as a duplicate.
+			 * Do NOT reset peer->last_seq here: boot_id is unique per context
+			 * incarnation, so a real restart already changes it and passes the
+			 * duplicate check on its own. Keeping last_seq preserves strict
+			 * (boot_id, seq) replay protection -- a reset would let a delayed
+			 * or replayed packet with the same boot_id slip through.
 			 */
-			peer->last_seq = 0;
 			declare_dead(ctx, peer);
 		}
 	}
@@ -1246,7 +1247,8 @@ uint32_t dhac_formula_quota(dhac_ctx_t *ctx, const char *dead_uuid,
 
 	if (n == 0) {
 		out->unallocated = R;
-		return R;
+		out->quota_self = 0;
+		return out->quota_self;
 	}
 
 	/* single candidate -> it takes the whole slot */
@@ -1258,7 +1260,7 @@ uint32_t dhac_formula_quota(dhac_ctx_t *ctx, const char *dead_uuid,
 
 			out->quota_self = !strcmp(cand[0].uuid, ctx->self_uuid) ? take : 0;
 			out->unallocated = R - take;
-			return out->unallocated;
+			return out->quota_self;
 		}
 	}
 
@@ -1270,7 +1272,7 @@ uint32_t dhac_formula_quota(dhac_ctx_t *ctx, const char *dead_uuid,
 			break;
 		}
 	}
-	return unalloc;
+	return out->quota_self;
 }
 
 static void mk_declare_tick(dhac_ctx_t *ctx, const dhac_assignment_t *a)
@@ -1742,7 +1744,7 @@ static dhac_obs_entry_t *obs_get(dhac_ctx_t *ctx, uint32_t node_id)
 
 static dhac_pkt_status_t observer_on_packet(dhac_ctx_t *ctx,
 											const uint8_t *buf, size_t len,
-											uint64_t now_mono)
+											uint64_t now_mono, uint64_t now_wall)
 {
 	dhac_pulse_t p;
 	dhac_pulse_err_t err;
@@ -1762,11 +1764,52 @@ static dhac_pkt_status_t observer_on_packet(dhac_ctx_t *ctx,
 		return DHAC_PKT_DROP_GROUP;
 	}
 
+	/* wall-clock skew guard: same rule as the member path (stale/replay) */
+	if (ctx->cfg.skew_bound > 0 && now_wall) {
+		int64_t delta = (int64_t)now_wall - (int64_t)p.f.ts;
+
+		if (delta < 0) {
+			delta = -delta;
+		}
+		if (delta > ctx->cfg.skew_bound) {
+			ctx->stats.stale_ts++;
+			return DHAC_PKT_DROP_SKEW;
+		}
+	}
+
 	e = obs_get(ctx, p.f.node_id);
 	if (!e) {
 		return DHAC_PKT_DROP_UNKNOWN;
 	}
-	dhac_strlcpy(e->uuid, "", sizeof(e->uuid));
+	/* replay guard: same boot id and a seq that is not newer */
+	if (e->last_seen_mono && e->boot == p.f.boot_id && p.f.seq <= e->last_seq) {
+		ctx->stats.packets_dup++;
+		return DHAC_PKT_DROP_DUP;
+	}
+	e->boot = p.f.boot_id;
+	e->last_seq = p.f.seq;
+
+	/*
+	 * Resolve the peer uuid from the configured member table (by node_id) the
+	 * first time we hear from it; an OBSERVER_STATE packet carries no uuid, so
+	 * without this the telemetry would report an empty identity.
+	 */
+	if (e->uuid[0] == '\0') {
+		int mi;
+		char norm[65];
+		uint32_t nid;
+
+		for (mi = 0; mi < ctx->cfg.member_count; mi++) {
+			if (dhac_identity_derive(ctx->cfg.members[mi].node_uuid, norm,
+									 sizeof(norm), &nid) >= 0 &&
+				nid == p.f.node_id) {
+				dhac_strlcpy(e->uuid, ctx->cfg.members[mi].node_uuid,
+							 sizeof(e->uuid));
+				break;
+			}
+		}
+	}
+
 	e->role = dhac_state_from_byte(p.f.role);
 	e->last_seen_mono = now_mono;
 	e->last_seen_ms = p.f.ts;
@@ -1968,6 +2011,11 @@ static void on_pulse(dhac_ctx_t *ctx, const dhac_pulse_t *p, const char *src_ip,
 		peer->mk_finish = 1;
 		peer->mk_finish_ms = now_mono;
 	}
+
+	/* hand the opaque app TLV to the host (first occurrence, see dhac_wire.h) */
+	if (p->has_app_tlv && ctx->cbs.on_app_tlv) {
+		ctx->cbs.on_app_tlv(ctx->ud, p->f.node_id, p->app_tlv, p->app_tlv_len);
+	}
 }
 
 /* ========================================================================= */
@@ -1996,7 +2044,7 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 		if (channel != 1) {
 			return DHAC_PKT_DROP_TYPE;
 		}
-		return observer_on_packet(ctx, buf, len, now_mono_ms);
+		return observer_on_packet(ctx, buf, len, now_mono_ms, now_wall_ms);
 	}
 
 	if (channel != 0) {
@@ -2313,7 +2361,12 @@ dhac_err_t dhac_ctx_reload(dhac_ctx_t *ctx, const dhac_config_t *new_cfg,
 		new_cfg->port != ctx->cfg.port ||
 		new_cfg->ttl != ctx->cfg.ttl ||
 		new_cfg->observer.enabled != ctx->cfg.observer.enabled ||
-		new_cfg->observer.port != ctx->cfg.observer.port) {
+		new_cfg->observer.port != ctx->cfg.observer.port ||
+		new_cfg->observer_unicast_only != ctx->cfg.observer_unicast_only ||
+		dhac_strcmp(new_cfg->observer_multicast_address,
+					ctx->cfg.observer_multicast_address) != 0 ||
+		new_cfg->observer_ttl != ctx->cfg.observer_ttl ||
+		new_cfg->fd_params_in_key != ctx->cfg.fd_params_in_key) {
 		deferred = 1;
 	}
 

@@ -226,6 +226,13 @@ typedef struct dhac_pulse {
 
 	int has_dest;
 	dhac_dest_t dest;
+	/*
+	 * Raw value of the DEST TLV (tag 0x06), first occurrence. Aliases the
+	 * decode input buffer; valid only for the duration of the callback that
+	 * receives it. Set even when has_dest == 0 (custom ver != 2).
+	 */
+	const uint8_t *dest_raw;
+	uint16_t dest_raw_len;
 
 	int has_cfg_hash;
 	uint8_t cfg_hash[8];

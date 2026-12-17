@@ -217,6 +217,41 @@ static void test_dest_subs(void)
 	CHECK(out.sub_count == DHAC_DEST_MAX_SUB, "DEST sub_count round-trips");
 	CHECK(!strcmp(out.sub[3].profile, "p3"), "DEST last profile round-trips");
 	CHECK(!strcmp(out.sub[2].uri, "sip:10.0.0.2:5060"), "DEST mid uri round-trips");
+	CHECK(p.dest_raw && p.dest_raw_len >= 13, "DEST raw payload captured for ver=2");
+}
+
+/*
+	* A DEST whose version byte is not 2 is not the canonical layout: the decoder
+	* must leave has_dest=0 and expose the raw tag payload so the core can hand it
+	* to an on_dest override (or drop it as a malformed TLV when there is none).
+	*/
+static void test_dest_unknown_ver(void)
+{
+	uint8_t tlv[256];
+	uint8_t raw[13];
+	dhac_tlv_builder_t b;
+	dhac_pulse_t p;
+	dhac_pulse_fields_t f;
+	uint8_t pkt[DHAC_PULSE_MAX_LEN];
+	size_t tlv_len, pkt_len;
+
+	memset(raw, 0, sizeof(raw));
+	raw[0] = 3;					/* unknown DEST version */
+	raw[1] = DHAC_DEST_F_DRAIN;
+
+	dhac_tlv_builder_init(&b, tlv, sizeof(tlv));
+	CHECK(dhac_tlv_add(&b, DHAC_TLV_DEST, raw, (uint16_t)sizeof(raw)) == 0,
+		  "add DEST ver=3 TLV");
+	tlv_len = b.used;
+
+	fill_fields(&f, DHAC_MSG_OBSERVER_STATE);
+	CHECK(dhac_pulse_encode(pkt, sizeof(pkt), &f, tlv, tlv_len, KEY, sizeof(KEY),
+							&pkt_len) == 0, "encode OBSERVER_STATE (ver=3)");
+	CHECK(dhac_pulse_decode(pkt, pkt_len, KEY, sizeof(KEY), &p) == DHAC_PULSE_OK,
+		  "decode OBSERVER_STATE (ver=3)");
+	CHECK(!p.has_dest, "unknown DEST ver is not parsed as v2");
+	CHECK(p.dest_raw && p.dest_raw_len == sizeof(raw), "raw DEST payload exposed");
+	CHECK(p.dest_raw && p.dest_raw[0] == 3, "raw DEST payload contents");
 }
 
 static void test_legacy_detect(void)
@@ -233,6 +268,7 @@ int main(void)
 	test_identity();
 	test_roundtrip();
 	test_dest_subs();
+	test_dest_unknown_ver();
 	test_legacy_detect();
 
 	printf("\n%s\n", g_fail ? "FAILURES" : "ALL PASSED");

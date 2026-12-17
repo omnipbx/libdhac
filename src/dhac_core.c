@@ -25,25 +25,9 @@
 #include <stdlib.h>
 #include <stdarg.h>
 
-/*
- * Per-context boot counter. boot_id must be unique for every context creation:
- * the duplicate-pulse check on the receive path compares (boot_id, seq), and a
- * restarted node reuses its switchs_uuid/node_id. A purely deterministic
- * boot_id would make every pulse of the restarted node look like a duplicate
- * (its seq restarts at 1, below the remembered last_seq), so the node could
- * never rejoin until its seq climbed past the old value (observed on the stand:
- * a reloaded node stuck in PROPOSED_* for minutes, then joining "by chance").
- */
-static uint32_t dhac_boot_counter = 0;
-
 /* ========================================================================= */
 /* Deterministic role assignment (former hc_roles)                           */
 /* ========================================================================= */
-
-static int uuid_cmp(const void *a, const void *b)
-{
-	return strcmp((const char *)a, (const char *)b);
-}
 
 void dhac_view_hash(const char uuids[][64], int count, char out[DHAC_HASH_HEX_LEN])
 {
@@ -64,7 +48,18 @@ void dhac_view_hash(const char uuids[][64], int count, char out[DHAC_HASH_HEX_LE
 	for (i = 0; i < count; i++) {
 		dhac_strlcpy(sorted[i], uuids[i], sizeof(sorted[i]));
 	}
-	qsort(sorted, (size_t)count, sizeof(sorted[0]), uuid_cmp);
+	/* deterministic insertion sort by uuid (N <= DHAC_MAX_NODES) */
+	for (i = 1; i < count; i++) {
+		char key[64];
+		int j = i - 1;
+
+		memcpy(key, sorted[i], sizeof(key));
+		while (j >= 0 && strcmp(sorted[j], key) > 0) {
+			memcpy(sorted[j + 1], sorted[j], sizeof(sorted[0]));
+			j--;
+		}
+		memcpy(sorted[j + 1], key, sizeof(key));
+	}
 
 	memset(buf, 0, sizeof(buf));
 	for (i = 0; i < count && used + 65 < sizeof(buf); i++) {
@@ -112,17 +107,6 @@ typedef struct dhac_role_item {
 	uint8_t parked;   /* 0 = active; else parked role (MAINTENANCE / QUARANTINE) */
 } dhac_role_item_t;
 
-static int role_cmp(const void *a, const void *b)
-{
-	const dhac_role_item_t *x = (const dhac_role_item_t *)a;
-	const dhac_role_item_t *y = (const dhac_role_item_t *)b;
-
-	if (x->tenure != y->tenure) {
-		return x->tenure < y->tenure ? -1 : 1;
-	}
-	return strcmp(x->uuid, y->uuid);
-}
-
 void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
 						const uint8_t *parked, int desired_masters,
 						int count, dhac_assignment_t *out)
@@ -153,7 +137,20 @@ void dhac_roles_compute(const char uuids[][64], const uint32_t tenure[],
 			parked_count++;
 		}
 	}
-	qsort(items, (size_t)count, sizeof(items[0]), role_cmp);
+	/* deterministic insertion sort by (tenure, uuid) (N <= DHAC_MAX_NODES) */
+	for (i = 1; i < count; i++) {
+		dhac_role_item_t key = items[i];
+		int j = i - 1;
+
+		while (j >= 0 &&
+			   (items[j].tenure > key.tenure ||
+				(items[j].tenure == key.tenure &&
+				 strcmp(items[j].uuid, key.uuid) > 0))) {
+			items[j + 1] = items[j];
+			j--;
+		}
+		items[j + 1] = key;
+	}
 
 	masters = desired_masters;
 	if (masters < 0) {
@@ -1093,16 +1090,6 @@ typedef struct dhac_cand {
 	uint32_t safe_capacity;
 } dhac_cand_t;
 
-static int cand_cmp(const void *a, const void *b)
-{
-	const dhac_cand_t *x = (const dhac_cand_t *)a;
-	const dhac_cand_t *y = (const dhac_cand_t *)b;
-
-	if (x->node_id < y->node_id) return -1;
-	if (x->node_id > y->node_id) return 1;
-	return 0;
-}
-
 static int build_candidates(dhac_ctx_t *ctx, const char *dead_uuid,
 							dhac_cand_t *c, int max)
 {
@@ -1237,7 +1224,17 @@ uint32_t dhac_formula_quota(dhac_ctx_t *ctx, const char *dead_uuid,
 
 	n = build_candidates(ctx, dead_uuid, cand, DHAC_MAX_NODES);
 	out->candidates = n;
-	qsort(cand, (size_t)n, sizeof(cand[0]), cand_cmp);
+	/* deterministic insertion sort by node_id (N <= DHAC_MAX_NODES) */
+	for (i = 1; i < n; i++) {
+		dhac_cand_t key = cand[i];
+		int j = i - 1;
+
+		while (j >= 0 && cand[j].node_id > key.node_id) {
+			cand[j + 1] = cand[j];
+			j--;
+		}
+		cand[j + 1] = key;
+	}
 
 	for (i = 0; i < n; i++) {
 		wf[i].node_id = cand[i].node_id;
@@ -1275,11 +1272,11 @@ uint32_t dhac_formula_quota(dhac_ctx_t *ctx, const char *dead_uuid,
 	return out->quota_self;
 }
 
-static void mk_declare_tick(dhac_ctx_t *ctx, const dhac_assignment_t *a)
+static void mk_declare_tick(dhac_ctx_t *ctx)
 {
 	int i;
 
-	if (!a || ctx->state != DHAC_STATE_MASTER) {
+	if (ctx->state != DHAC_STATE_MASTER) {
 		return;
 	}
 
@@ -1330,20 +1327,36 @@ static void mk_declare_tick(dhac_ctx_t *ctx, const dhac_assignment_t *a)
 		}
 	}
 
-	/* publish the batch snapshot */
+	/*
+	 * Publish the batch snapshot, SPLIT by marker type: a batch is either all
+	 * single (0x02) or all multi (0x03). Mixing them in one batch would tag
+	 * the multi entries with the type of dead_masters[0].
+	 */
 	if (ctx->cbs.on_recovery_batch && ctx->dead_master_count > 0) {
 		dhac_recovery_batch_t batch;
-		int k;
+		int k, want_single;
 
-		memset(&batch, 0, sizeof(batch));
-		for (k = 0; k < ctx->dead_master_count && k < DHAC_MAX_RECOVERY_FROM; k++) {
-			dhac_strlcpy(batch.uuids[k], ctx->dead_masters[k].uuid,
-						 sizeof(batch.uuids[k]));
-			batch.node_ids[k] = ctx->dead_masters[k].node_id;
+		for (want_single = 1; want_single >= 0; want_single--) {
+			memset(&batch, 0, sizeof(batch));
+			batch.is_single = want_single;
+			for (k = 0; k < ctx->dead_master_count &&
+					 batch.count < DHAC_MAX_RECOVERY_FROM; k++) {
+				int is_single = (ctx->dead_masters[k].type ==
+								 DHAC_TLV_RECOVERY_FROM) ? 1 : 0;
+
+				if (is_single != want_single) {
+					continue;
+				}
+				dhac_strlcpy(batch.uuids[batch.count],
+							 ctx->dead_masters[k].uuid,
+							 sizeof(batch.uuids[batch.count]));
+				batch.node_ids[batch.count] = ctx->dead_masters[k].node_id;
+				batch.count++;
+			}
+			if (batch.count > 0) {
+				ctx->cbs.on_recovery_batch(ctx->ud, &batch);
+			}
 		}
-		batch.count = k;
-		batch.is_single = (ctx->dead_masters[0].type == DHAC_TLV_RECOVERY_FROM);
-		ctx->cbs.on_recovery_batch(ctx->ud, &batch);
 	}
 }
 
@@ -1474,9 +1487,9 @@ static void mk_wait_tick(dhac_ctx_t *ctx)
 	}
 }
 
-static void markers_tick(dhac_ctx_t *ctx, const dhac_assignment_t *a)
+static void markers_tick(dhac_ctx_t *ctx)
 {
-	mk_declare_tick(ctx, a);
+	mk_declare_tick(ctx);
 	mk_wait_tick(ctx);
 }
 
@@ -1655,8 +1668,6 @@ static void send_observer_state(dhac_ctx_t *ctx)
 		dhac_tlv_add_u16(&b, DHAC_TLV_SESSIONS, s);
 	}
 
-	memset(&d, 0, sizeof(d));
-	d.ver = 2;
 	/*
 	 * Publish every non-active state to the PROXY so its dispatcher can be
 	 * rebuilt: MAINTENANCE / QUARANTINE are excluded from the active pool,
@@ -1664,37 +1675,56 @@ static void send_observer_state(dhac_ctx_t *ctx)
 	 * OR-ed in too, so a `maintenance on` / `quarantine on` is visible at once,
 	 * even before the next handshake tick commits the new role.
 	 */
-	d.flags = 0;
-	if (ctx->state == DHAC_STATE_MAINTENANCE || ctx->maint_intent) {
-		d.flags |= DHAC_DEST_F_MAINTENANCE;
+	{
+		uint8_t dest_flags = 0;
+
+		if (ctx->state == DHAC_STATE_MAINTENANCE || ctx->maint_intent) {
+			dest_flags |= DHAC_DEST_F_MAINTENANCE;
+		}
+		if (ctx->state == DHAC_STATE_QUARANTINE || ctx->quarantine_intent) {
+			dest_flags |= DHAC_DEST_F_QUARANTINE;
+		}
+		if (ctx->state == DHAC_STATE_SAFE_MODE ||
+			ctx->state == DHAC_STATE_DECLARED_HUNG) {
+			dest_flags |= DHAC_DEST_F_DRAIN;
+		}
+
+		if (ctx->cbs.encode_dest) {
+			/* host-owned DEST format: the callback writes the raw tag value */
+			uint8_t raw_dest[DHAC_PULSE_MAX_LEN];
+			size_t dl = ctx->cbs.encode_dest(ctx->ud, ctx->state, dest_flags,
+											 raw_dest, sizeof(raw_dest));
+
+			if (dl > 0 && dl <= sizeof(raw_dest)) {
+				dhac_tlv_add(&b, DHAC_TLV_DEST, raw_dest, (uint16_t)dl);
+			}
+		} else {
+			memset(&d, 0, sizeof(d));
+			d.ver = 2;
+			d.flags = dest_flags;
+			d.setid = ctx->cfg.observer.setid;
+			d.interval = (uint32_t)ctx->cfg.observer.interval_ms;
+			if (ctx->cbs.get_local_endpoints) {
+				ep_count = ctx->cbs.get_local_endpoints(ctx->ud, eps,
+														DHAC_MAX_ENDPOINTS);
+			}
+			if (ep_count < 0) {
+				ep_count = 0;
+			}
+			if (ep_count > DHAC_MAX_ENDPOINTS) {
+				ep_count = DHAC_MAX_ENDPOINTS;
+			}
+			d.sub_count = (uint8_t)ep_count;
+			for (i = 0; i < ep_count; i++) {
+				dhac_strlcpy(d.sub[i].profile, eps[i].name, sizeof(d.sub[i].profile));
+				dhac_strlcpy(d.sub[i].uri, eps[i].uri, sizeof(d.sub[i].uri));
+				dhac_strlcpy(d.sub[i].bind_uri, eps[i].bind_uri, sizeof(d.sub[i].bind_uri));
+				dhac_strlcpy(d.sub[i].ws_bind_uri, eps[i].ws_uri, sizeof(d.sub[i].ws_bind_uri));
+				dhac_strlcpy(d.sub[i].wss_bind_uri, eps[i].wss_uri, sizeof(d.sub[i].wss_bind_uri));
+			}
+			dhac_tlv_add_dest(&b, &d);
+		}
 	}
-	if (ctx->state == DHAC_STATE_QUARANTINE || ctx->quarantine_intent) {
-		d.flags |= DHAC_DEST_F_QUARANTINE;
-	}
-	if (ctx->state == DHAC_STATE_SAFE_MODE ||
-		ctx->state == DHAC_STATE_DECLARED_HUNG) {
-		d.flags |= DHAC_DEST_F_DRAIN;
-	}
-	d.setid = ctx->cfg.observer.setid;
-	d.interval = (uint32_t)ctx->cfg.observer.interval_ms;
-	if (ctx->cbs.get_local_endpoints) {
-		ep_count = ctx->cbs.get_local_endpoints(ctx->ud, eps, DHAC_MAX_ENDPOINTS);
-	}
-	if (ep_count < 0) {
-		ep_count = 0;
-	}
-	if (ep_count > DHAC_MAX_ENDPOINTS) {
-		ep_count = DHAC_MAX_ENDPOINTS;
-	}
-	d.sub_count = (uint8_t)ep_count;
-	for (i = 0; i < ep_count; i++) {
-		dhac_strlcpy(d.sub[i].profile, eps[i].name, sizeof(d.sub[i].profile));
-		dhac_strlcpy(d.sub[i].uri, eps[i].uri, sizeof(d.sub[i].uri));
-		dhac_strlcpy(d.sub[i].bind_uri, eps[i].bind_uri, sizeof(d.sub[i].bind_uri));
-		dhac_strlcpy(d.sub[i].ws_bind_uri, eps[i].ws_uri, sizeof(d.sub[i].ws_bind_uri));
-		dhac_strlcpy(d.sub[i].wss_bind_uri, eps[i].wss_uri, sizeof(d.sub[i].wss_bind_uri));
-	}
-	dhac_tlv_add_dest(&b, &d);
 
 	if (ctx->cfg_hash_set) {
 		dhac_tlv_add_cfg_hash(&b, ctx->cfg_hash);
@@ -1716,6 +1746,26 @@ static void send_observer_state(dhac_ctx_t *ctx)
 						  &len) == 0) {
 		send_to_observers(ctx, buf, len);
 		ctx->stats.observer_sent++;
+	}
+}
+
+/*
+	* Map a decode error to the matching statistics counter and packet status.
+	* Shared by the member and observer receive paths so both classify bad
+	* datagrams identically.
+	*/
+static dhac_pkt_status_t record_decode_error(dhac_ctx_t *ctx, dhac_pulse_err_t err)
+{
+	switch (err) {
+	case DHAC_PULSE_E_SHORT:    ctx->stats.short_pkt++;     return DHAC_PKT_DROP_SHORT;
+	case DHAC_PULSE_E_MAGIC:    ctx->stats.bad_magic++;     return DHAC_PKT_DROP_MAGIC;
+	case DHAC_PULSE_E_LEGACY:   ctx->stats.legacy_v2++;     return DHAC_PKT_DROP_LEGACY_V2;
+	case DHAC_PULSE_E_VER:      ctx->stats.bad_ver++;       return DHAC_PKT_DROP_VER;
+	case DHAC_PULSE_E_LEN:      ctx->stats.bad_len++;       return DHAC_PKT_DROP_LEN;
+	case DHAC_PULSE_E_MAC:      ctx->stats.hmac_fail++;     return DHAC_PKT_DROP_MAC;
+	case DHAC_PULSE_E_TLV:      ctx->stats.malformed_tlv++; return DHAC_PKT_DROP_TLV;
+	case DHAC_PULSE_E_CRITICAL: ctx->stats.critical_tlv++;  return DHAC_PKT_DROP_CRITICAL;
+	default:                    ctx->stats.garbage_count++; return DHAC_PKT_DROP_UNKNOWN;
 	}
 }
 
@@ -1753,8 +1803,7 @@ static dhac_pkt_status_t observer_on_packet(dhac_ctx_t *ctx,
 
 	err = dhac_pulse_decode(buf, len, ctx->observer_key, sizeof(ctx->observer_key), &p);
 	if (err != DHAC_PULSE_OK) {
-		ctx->stats.hmac_fail += (err == DHAC_PULSE_E_MAC) ? 1 : 0;
-		return DHAC_PKT_DROP_MAC;
+		return record_decode_error(ctx, err);
 	}
 	if (p.f.msg_type != DHAC_MSG_OBSERVER_STATE) {
 		return DHAC_PKT_DROP_TYPE;
@@ -1808,6 +1857,23 @@ static dhac_pkt_status_t observer_on_packet(dhac_ctx_t *ctx,
 				break;
 			}
 		}
+	}
+
+	/*
+	 * Custom DEST payload: hand the raw TLV value to the host callback so a
+	 * host that owns the DEST format (e.g. mod_handoff_cluster) can decode it
+	 * itself. When no callback is registered a DEST that did not decode as the
+	 * canonical v2 layout is a malformed TLV and is dropped (strictness: ver!=2
+	 * without an override is a decode error, never silently ignored).
+	 */
+	if (ctx->cbs.on_dest && p.dest_raw) {
+		ctx->cbs.on_dest(ctx->ud, e->uuid, p.f.node_id,
+						 dhac_state_from_byte(p.f.role),
+						 p.dest_raw, p.dest_raw_len);
+	}
+	if (!p.has_dest && p.dest_raw && !ctx->cbs.on_dest) {
+		ctx->stats.malformed_tlv++;
+		return DHAC_PKT_DROP_TLV;
 	}
 
 	e->role = dhac_state_from_byte(p.f.role);
@@ -2055,28 +2121,7 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 							ctx->group_key_set ? ctx->group_key : NULL,
 							ctx->group_key_set ? sizeof(ctx->group_key) : 0, &p);
 	if (err != DHAC_PULSE_OK) {
-		switch (err) {
-		case DHAC_PULSE_E_SHORT:   ctx->stats.short_pkt++; break;
-		case DHAC_PULSE_E_MAGIC:   ctx->stats.bad_magic++; break;
-		case DHAC_PULSE_E_LEGACY:  ctx->stats.legacy_v2++; break;
-		case DHAC_PULSE_E_VER:     ctx->stats.bad_ver++; break;
-		case DHAC_PULSE_E_LEN:     ctx->stats.bad_len++; break;
-		case DHAC_PULSE_E_MAC:     ctx->stats.hmac_fail++; break;
-		case DHAC_PULSE_E_TLV:     ctx->stats.malformed_tlv++; break;
-		case DHAC_PULSE_E_CRITICAL:ctx->stats.critical_tlv++; break;
-		default:                   ctx->stats.garbage_count++; break;
-		}
-		switch (err) {
-		case DHAC_PULSE_E_SHORT:   return DHAC_PKT_DROP_SHORT;
-		case DHAC_PULSE_E_MAGIC:   return DHAC_PKT_DROP_MAGIC;
-		case DHAC_PULSE_E_LEGACY:  return DHAC_PKT_DROP_LEGACY_V2;
-		case DHAC_PULSE_E_VER:     return DHAC_PKT_DROP_VER;
-		case DHAC_PULSE_E_LEN:     return DHAC_PKT_DROP_LEN;
-		case DHAC_PULSE_E_MAC:     return DHAC_PKT_DROP_MAC;
-		case DHAC_PULSE_E_TLV:     return DHAC_PKT_DROP_TLV;
-		case DHAC_PULSE_E_CRITICAL:return DHAC_PKT_DROP_CRITICAL;
-		default:                   return DHAC_PKT_DROP_UNKNOWN;
-		}
+		return record_decode_error(ctx, err);
 	}
 
 	ctx->stats.packets_recv++;
@@ -2209,6 +2254,18 @@ void dhac_engine_tick(dhac_ctx_t *ctx, uint64_t now_mono_ms, uint64_t now_wall_m
 	}
 
 	if (ctx->state == DHAC_STATE_SAFE_MODE) {
+		/*
+		 * A SAFE_MODE node stops participating (no FD/handshake/markers/pulse),
+		 * but it must still publish OBSERVER_STATE with DHAC_DEST_F_DRAIN so the
+		 * balancer learns about the failure at once instead of by timeout.
+		 */
+		if (ctx->cfg.observer.enabled && !ctx->cfg.observer.listen_only &&
+			ctx->cfg.observer.interval_ms > 0 &&
+			now_mono_ms - ctx->last_observer_ms >=
+			(uint64_t)ctx->cfg.observer.interval_ms) {
+			ctx->last_observer_ms = now_mono_ms;
+			send_observer_state(ctx);
+		}
 		return;
 	}
 
@@ -2224,24 +2281,9 @@ void dhac_engine_tick(dhac_ctx_t *ctx, uint64_t now_mono_ms, uint64_t now_wall_m
 		tick = DHAC_DEF_TICK_INTERVAL;
 	}
 	if (now_mono_ms - ctx->hs.last_tick_ms >= (uint64_t)tick) {
-		dhac_assignment_t assignment;
-		dhac_peer_t *peer;
-		int i;
-
 		ctx->hs.last_tick_ms = now_mono_ms;
 		hs_tick(ctx);
-
-		/* rebuild the assignment for the markers tick */
-		memset(&assignment, 0, sizeof(assignment));
-		for (i = 0; i < ctx->peer_count; i++) {
-			peer = &ctx->peers[i];
-			if (peer->alive && !peer->flapping) {
-				dhac_strlcpy(assignment.uuid[assignment.count], peer->node_uuid,
-							 sizeof(assignment.uuid[0]));
-				assignment.count++;
-			}
-		}
-		markers_tick(ctx, &assignment);
+		markers_tick(ctx);
 	}
 
 	if (now_mono_ms - ctx->last_pulse_ms >=
@@ -2305,12 +2347,47 @@ dhac_ctx_t *dhac_ctx_create(const dhac_config_t *cfg, const dhac_callbacks_t *cb
 						 &ctx->node_id);
 	ctx->group_id = dhac_crc16_ccitt(cfg->group_name);
 	ctx->group_id_set = 1;
-	/* Mix in a per-creation counter so a reloaded node gets a new boot_id
-	 * (see dhac_boot_counter). */
-	ctx->boot_id = (uint32_t)(dhac_crc16_ccitt(cfg->self_uuid) << 16) ^
-		(uint32_t)ctx->node_id ^ (++dhac_boot_counter * 0x9E3779B1u);
-	if (ctx->boot_id == 0) {
-		ctx->boot_id = 1;
+	/*
+	 * boot_id must be unique for every context creation: the duplicate-pulse
+	 * check compares (boot_id, seq), and a restarted node reuses its
+	 * switchs_uuid/node_id with seq restarting at 1. Derive it from
+	 * SHA-256(boot_nonce, ctx address, self_uuid): concurrent creates get
+	 * different ids and a reloaded node gets a new one, without any global
+	 * mutable state. A host that supplies boot_nonce (monotonic/random)
+	 * guarantees uniqueness even across address reuse.
+	 */
+	{
+		uint8_t material[128];
+		uint8_t digest[DHAC_SHA256_LEN];
+		uint64_t nonce = 0;
+		uintptr_t addr = (uintptr_t)ctx;
+		size_t pos = 0;
+
+		if (cfg->struct_size >=
+			offsetof(dhac_config_t, boot_nonce) + sizeof(cfg->boot_nonce)) {
+			nonce = cfg->boot_nonce;
+		}
+		memcpy(material + pos, &nonce, sizeof(nonce));
+		pos += sizeof(nonce);
+		memcpy(material + pos, &addr, sizeof(addr));
+		pos += sizeof(addr);
+		{
+			size_t ulen = strlen(cfg->self_uuid);
+
+			if (ulen > sizeof(material) - pos) {
+				ulen = sizeof(material) - pos;
+			}
+			memcpy(material + pos, cfg->self_uuid, ulen);
+			pos += ulen;
+		}
+		dhac_sha256(material, pos, digest);
+		ctx->boot_id = ((uint32_t)digest[0] << 24) |
+					   ((uint32_t)digest[1] << 16) |
+					   ((uint32_t)digest[2] << 8)  |
+					    (uint32_t)digest[3];
+		if (ctx->boot_id == 0) {
+			ctx->boot_id = 1;
+		}
 	}
 
 	dhac_config_derive_keys(cfg, ctx->group_key, &ctx->group_key_set,
@@ -2406,6 +2483,8 @@ dhac_err_t dhac_ctx_reload(dhac_ctx_t *ctx, const dhac_config_t *new_cfg,
 	for (i = 0; i < new_cfg->member_count && i < DHAC_MAX_NODES; i++) {
 		ctx->cfg.members[i] = new_cfg->members[i];
 	}
+	/* the member set may have changed: re-arm the never-seen warnings */
+	ctx->members_warned = 0;
 	/*
 	 * Keep already-created peer entries in sync with the new member table:
 	 * node_ip/hostname are seeded from the config at peer creation, so a
@@ -2515,6 +2594,8 @@ void dhac_ctx_set_safe_mode(dhac_ctx_t *ctx, const char *reason)
 	}
 	dhac_strlcpy(ctx->safe_reason, reason ? reason : "-", sizeof(ctx->safe_reason));
 	dhac_set_state(ctx, DHAC_STATE_SAFE_MODE, reason);
+	/* publish DRAIN at once: a SAFE_MODE node may not run another tick */
+	send_observer_state(ctx);
 	dhac_fire_event(ctx, DHAC_EV_SAFE_MODE, DHAC_STATE_UNKNOWN,
 					DHAC_STATE_SAFE_MODE, NULL, 0, reason);
 }

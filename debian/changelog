@@ -1,3 +1,32 @@
+libdhac (1.0.0-10) unstable; urgency=medium
+
+  * safe-mode: set_safe_mode() and the engine tick now emit OBSERVER_STATE
+    with DHAC_DEST_F_DRAIN immediately, so a PROXY sees the drain even while
+    the member state machine is latched in SAFE_MODE.
+  * recovery: on_recovery_batch is batched per type (single vs multi) with two
+    passes instead of a single misclassified flag when the queue is mixed.
+  * internal: mk_declare_tick()/markers_tick() drop the assignment parameter
+    (it was only used to gate on state); dhac_ctx_reload() re-arms
+    members_warned; removed the dead quarantine_recovery_needed field.
+  * config: dhac_config_validate() checks node_id uniqueness with a single
+    O(N log N) insertion sort over the normalized ids instead of recomputing
+    SHA-256 per pair.
+  * core: replaced all qsort() calls (view hash, roles, water-fill) with
+    deterministic insertion sorts (no libc qsort dependency, N <= 64).
+  * decode: added record_decode_error() to map a dhac_pulse_err_t to the
+    matching DHAC_PKT_DROP_* and stats counter, shared by the member and
+    observer paths (removes the duplicated switch).
+  * boot: boot_id is derived from SHA-256(boot_nonce, ctx, self_uuid) with no
+    global mutable counter; dhac_config_t gained boot_nonce (host-supplied
+    uniqueness across address reuse). ABI size guarded by offsetof.
+  * wire/DEST: dhac_pulse_t exposes the raw tag 0x06 payload (dest_raw/len);
+    parse_dest_sub() rejects strings without a NUL terminator; parse_tlv()
+    only parses the canonical DEST when ver==2, otherwise leaves has_dest=0.
+  * api: dhac_callbacks_t gained optional encode_dest()/on_dest() so a host can
+    own the DEST payload; an undecoded DEST without on_dest is a DROP_TLV.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Wed, 17 Dec 2026 12:30:00 +0300
+
 libdhac (1.0.0-9) unstable; urgency=medium
 
   * quota: dhac_formula_quota() returns out->quota_self on the n==0 / n==1 and

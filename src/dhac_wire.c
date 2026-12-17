@@ -622,6 +622,11 @@ static dhac_pulse_err_t parse_dest_sub(dhac_dest_sub_t *s, const uint8_t *v, uin
 		default: break;   /* unknown sub-tag: skip by len */
 		}
 		if (target) {
+			/* a NUL inside the wire bytes would silently truncate the C
+			 * string; reject it as malformed instead */
+			if (memchr(v + pos, '\0', slen) != NULL) {
+				return DHAC_PULSE_E_TLV;
+			}
 			memcpy(target, v + pos, slen);
 			target[slen] = '\0';
 		}
@@ -805,10 +810,24 @@ static dhac_pulse_err_t parse_tlv(dhac_pulse_t *p, const uint8_t *v, size_t len)
 			}
 			break;
 		case DHAC_TLV_DEST:
-			if (!p->has_dest) {
-				dhac_pulse_err_t e = parse_dest(p, val, l);
-				if (e != DHAC_PULSE_OK) {
-					return e;
+			/*
+			 * DEST (0x06) has no CRITICAL bit. Always keep the raw value (first
+			 * occurrence) so a host with a custom format can decode it; only
+			 * the standard DEST v2 (ver byte == 2) is parsed here. An unknown
+			 * version is left to the core, which either hands it to on_dest or
+			 * rejects the packet (see observer_on_packet).
+			 */
+			if (!p->dest_raw) {
+				if (l < 1) {
+					return DHAC_PULSE_E_TLV;
+				}
+				p->dest_raw = val;
+				p->dest_raw_len = l;
+				if (val[0] == 2) {
+					dhac_pulse_err_t e = parse_dest(p, val, l);
+					if (e != DHAC_PULSE_OK) {
+						return e;
+					}
 				}
 			}
 			break;

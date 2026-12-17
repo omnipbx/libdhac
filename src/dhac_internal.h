@@ -187,7 +187,6 @@ typedef struct dhac_peer {
 	int flap_recovery_needed;
 
 	int maint_recovery_needed;
-	int quarantine_recovery_needed;
 
 	uint32_t hs_state;
 	char hs_assignment[DHAC_HASH_HEX_LEN];

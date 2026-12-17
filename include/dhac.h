@@ -298,6 +298,16 @@ typedef struct dhac_config {
 	int  observer_unicast_only;
 	char observer_multicast_address[64];
 	int  observer_ttl;
+
+	/*
+	 * v1.1+ caller-supplied nonce (e.g. a monotonic/wall timestamp or OS
+	 * random) mixed into boot_id so a restarted node never collides with its
+	 * own previous incarnation without any process-wide mutable state. When
+	 * the host does not supply one (struct_size below this field, or 0), the
+	 * allocated context address still differentiates concurrently created
+	 * contexts, but the host SHOULD pass a fresh nonce per creation/reload.
+	 */
+	uint64_t boot_nonce;
 } dhac_config_t;
 
 /*
@@ -346,6 +356,21 @@ typedef struct dhac_callbacks {
 	/* Extension: custom TLV (tags 0x40..0x7F, written before the MAC) */
 	size_t (*encode_app_tlv)(void *ud, uint8_t *buf, size_t max_len);
 	void   (*on_app_tlv)(void *ud, uint32_t peer_id, const uint8_t *buf, size_t len);
+
+	/*
+	 * Optional override for the DEST TLV (tag 0x06) in OBSERVER_STATE:
+	 *  - encode_dest: if set, writes the raw value of tag 0x06 (without the
+	 *    3-byte TLV header) instead of building DEST v2 from
+	 *    get_local_endpoints. default_flags carries precomputed DHAC_DEST_F_*
+	 *    state flags.
+	 *  - on_dest: if set, receives the raw value of tag 0x06 on arrival; the
+	 *    buffer aliases the decode input and is valid only during the call.
+	 * Both are appended at the end to preserve the callbacks ABI.
+	 */
+	size_t (*encode_dest)(void *ud, dhac_state_t state, uint8_t default_flags,
+						  uint8_t *buf, size_t max_len);
+	void   (*on_dest)(void *ud, const char *peer_uuid, uint32_t peer_id,
+					  dhac_state_t role, const uint8_t *buf, size_t len);
 } dhac_callbacks_t;
 
 /* ------------------------------------------------------------------------- */

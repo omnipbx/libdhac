@@ -202,7 +202,6 @@ dhac_err_t dhac_config_validate(const dhac_config_t *c, char *err_buf, size_t er
 {
 	int i, seen = 0;
 	char norm[65];
-	uint32_t nid;
 
 	if (!c) {
 		return cfg_fail(err_buf, err_len, "null config");
@@ -277,32 +276,51 @@ dhac_err_t dhac_config_validate(const dhac_config_t *c, char *err_buf, size_t er
 						"an OBSERVER node needs observer.security_key");
 	}
 
-	/* members: each must have a usable identity and a unique node_id */
-	for (i = 0; i < c->member_count; i++) {
-		int j;
+	/*
+	 * Members: each must have a usable identity and a unique node_id. Derive
+	 * every node_id once (O(N)) and check duplicates via a deterministic
+	 * insertion sort (O(N^2) but N <= DHAC_MAX_NODES = 64, no libc qsort and
+	 * no repeated SHA-256).
+	 */
+	{
+		struct {
+			uint32_t nid;
+			int idx;
+		} ids[DHAC_MAX_NODES];
 
-		if (DHAC_ZSTR(c->members[i].node_uuid)) {
-			return cfg_fail(err_buf, err_len, "member[%d] has an empty uuid", i);
+		for (i = 0; i < c->member_count; i++) {
+			if (DHAC_ZSTR(c->members[i].node_uuid)) {
+				return cfg_fail(err_buf, err_len,
+								"member[%d] has an empty uuid", i);
+			}
+			if (dhac_identity_derive(c->members[i].node_uuid, norm,
+									 sizeof(norm), &ids[i].nid) < 0) {
+				return cfg_fail(err_buf, err_len,
+								"member[%d] uuid '%s' is unusable", i,
+								c->members[i].node_uuid);
+			}
+			ids[i].idx = i;
+			seen++;
 		}
-		if (dhac_identity_derive(c->members[i].node_uuid, norm, sizeof(norm),
-								 &nid) < 0) {
-			return cfg_fail(err_buf, err_len,
-							"member[%d] uuid '%s' is unusable", i,
-							c->members[i].node_uuid);
-		}
-		for (j = 0; j < i; j++) {
-			char norm2[65];
-			uint32_t nid2;
+		for (i = 1; i < c->member_count; i++) {
+			uint32_t key_nid = ids[i].nid;
+			int key_idx = ids[i].idx;
+			int j = i - 1;
 
-			dhac_identity_derive(c->members[j].node_uuid, norm2, sizeof(norm2),
-								 &nid2);
-			if (nid == nid2) {
+			while (j >= 0 && ids[j].nid > key_nid) {
+				ids[j + 1] = ids[j];
+				j--;
+			}
+			ids[j + 1].nid = key_nid;
+			ids[j + 1].idx = key_idx;
+		}
+		for (i = 1; i < c->member_count; i++) {
+			if (ids[i - 1].nid == ids[i].nid) {
 				return cfg_fail(err_buf, err_len,
 								"member[%d] and member[%d] share node_id %08x",
-								j, i, nid);
+								ids[i - 1].idx, ids[i].idx, ids[i].nid);
 			}
 		}
-		seen++;
 	}
 
 	if (c->node_mode == DHAC_NODE_MEMBER && seen == 0) {

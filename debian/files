@@ -1,0 +1,5 @@
+libdhac-dev_1.0.0-10_amd64.deb libdevel optional
+libdhac-doc_1.0.0-10_all.deb doc optional
+libdhac1-dbgsym_1.0.0-10_amd64.deb debug optional automatic=yes
+libdhac1_1.0.0-10_amd64.deb libs optional
+libdhac_1.0.0-10_amd64.buildinfo libs optional

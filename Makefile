@@ -21,7 +21,7 @@ SRCS = src/dhac_crypto.c src/dhac_waterfill.c src/dhac_wire.c \
 OBJS = $(SRCS:.c=.o)
 
 TESTS = tests/test_crypto_wire tests/test_waterfill tests/test_cluster_sim \
-        tests/test_listener
+        tests/test_listener tests/test_tickless
 
 .PHONY: all clean check install force
 

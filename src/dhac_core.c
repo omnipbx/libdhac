@@ -1914,6 +1914,23 @@ static dhac_pkt_status_t observer_on_packet(dhac_ctx_t *ctx,
 	if (!e->available && e->hits >= ctx->cfg.observer.recover_pulses) {
 		e->available = 1;
 	}
+
+	/*
+	 * Edge-triggered telemetry: report the freshly updated peer immediately so
+	 * a tickless observer host (e.g. the Go AZ-Proxy) gets the event right
+	 * after dhac_engine_on_packet() without waiting for a tick. In polling mode
+	 * this replaces the former per-tick callback of observer_tick().
+	 */
+	e->dirty = 1;
+	if (ctx->cbs.on_peer_telemetry) {
+		ctx->cbs.on_peer_telemetry(ctx->ud, e->uuid, e->node_id, e->role,
+								   e->available,
+								   dhac_age_ms(now_mono, e->last_seen_mono),
+								   e->flags, e->setid, e->interval,
+								   &e->metrics, e->eps, e->ep_count);
+	}
+	e->dirty = 0;
+
 	ctx->stats.observer_recv++;
 
 	return DHAC_PKT_ACCEPTED;
@@ -1926,7 +1943,6 @@ static void observer_tick(dhac_ctx_t *ctx)
 	for (i = 0; i < ctx->obs_count; i++) {
 		dhac_obs_entry_t *e = &ctx->obs[i];
 		uint64_t age;
-		int avail;
 
 		if (!e->used) {
 			continue;
@@ -1960,14 +1976,24 @@ static void observer_tick(dhac_ctx_t *ctx)
 			if (e->available && e->misses >= ctx->cfg.observer.dead_misses) {
 				e->available = 0;
 				e->hits = 0;
+				/* edge: the only tick-driven telemetry event is 1 -> 0 */
+				e->dirty = 1;
 			}
 		}
-		avail = e->available;
-		if (ctx->cbs.on_peer_telemetry) {
-			ctx->cbs.on_peer_telemetry(ctx->ud, e->uuid, e->node_id, e->role,
-									   avail, age, e->flags, e->setid,
-									   e->interval, &e->metrics, e->eps,
-									   e->ep_count);
+		/*
+			* Edge-triggered: emit only when the entry actually changed (here the
+			* availability 1 -> 0 transition; a fresh packet already emitted from
+			* observer_on_packet()). A steady tick emits nothing, so a tickless
+			* host sees exactly one callback per real change.
+			*/
+		if (e->dirty) {
+			e->dirty = 0;
+			if (ctx->cbs.on_peer_telemetry) {
+				ctx->cbs.on_peer_telemetry(ctx->ud, e->uuid, e->node_id,
+										   e->role, e->available, age,
+										   e->flags, e->setid, e->interval,
+										   &e->metrics, e->eps, e->ep_count);
+			}
 		}
 	}
 }
@@ -2299,6 +2325,141 @@ void dhac_engine_tick(dhac_ctx_t *ctx, uint64_t now_mono_ms, uint64_t now_wall_m
 		ctx->last_observer_ms = now_mono_ms;
 		send_observer_state(ctx);
 	}
+}
+
+/* ========================================================================= */
+/* Tickless scheduling                                                       */
+/* ========================================================================= */
+
+static void deadline_min(uint64_t *best, uint64_t cand)
+{
+	if (cand < *best) {
+		*best = cand;
+	}
+}
+
+uint64_t dhac_engine_next_deadline(const dhac_ctx_t *ctx)
+{
+	uint64_t best = UINT64_MAX;
+	int i;
+
+	if (!ctx) {
+		return UINT64_MAX;
+	}
+
+	/*
+		* SAFE_MODE: the node is latched out of the cluster; the only active timer
+		* is the periodic OBSERVER_STATE publication (DRAIN). A listen-only
+		* observer has no timers at all.
+		*/
+	if (ctx->state == DHAC_STATE_SAFE_MODE) {
+		if (ctx->cfg.observer.enabled && !ctx->cfg.observer.listen_only &&
+			ctx->cfg.observer.interval_ms > 0) {
+			return ctx->last_observer_ms + (uint64_t)ctx->cfg.observer.interval_ms;
+		}
+		return UINT64_MAX;
+	}
+
+	/*
+		* OBSERVER mode: the only time-driven transition is availability 1 -> 0
+		* when dead_misses intervals elapse since the last packet. This is the
+		* fully tickless path (used by the Go AZ-Proxy / Region-Proxy).
+		*/
+	if (ctx->cfg.node_mode == DHAC_NODE_OBSERVER) {
+		for (i = 0; i < ctx->obs_count; i++) {
+			const dhac_obs_entry_t *e = &ctx->obs[i];
+			uint32_t interval;
+			uint64_t timeout_ms;
+			int dead_misses;
+
+			if (!e->used || !e->available || !e->last_seen_mono) {
+				continue;
+			}
+			interval = e->interval ? e->interval :
+				(uint32_t)ctx->cfg.observer.interval_ms;
+			if (interval == 0) {
+				interval = 1000;
+			}
+			dead_misses = ctx->cfg.observer.dead_misses > 0 ?
+				ctx->cfg.observer.dead_misses : DHAC_DEF_OBSERVER_DEAD_MISSES;
+			timeout_ms = (uint64_t)interval * (uint64_t)dead_misses;
+			deadline_min(&best, e->last_seen_mono + timeout_ms);
+		}
+		return best;
+	}
+
+	/*
+		* MEMBER mode. Compute the real deadlines, then CAP the result at one tick
+		* interval: the failure detector and rejoin gates are time based, but the
+		* recovery markers (dead_master_tick) advance per tick, so the host must
+		* still tick at the configured cadence. This keeps the MEMBER mechanics
+		* identical to the polling model.
+		*/
+	{
+		uint64_t window = (uint64_t)(ctx->cfg.failure_threshold > 0 ?
+									 ctx->cfg.failure_threshold :
+									 DHAC_DEF_FAILURE_THRESHOLD);
+		uint64_t hb_ms = (uint64_t)(ctx->cfg.heartbeat_interval > 0 ?
+									ctx->cfg.heartbeat_interval :
+									DHAC_DEF_HEARTBEAT_INTERVAL);
+		uint64_t probe_interval = (uint64_t)(ctx->cfg.probe_interval > 0 ?
+											 ctx->cfg.probe_interval :
+											 DHAC_DEF_PROBE_INTERVAL);
+		uint64_t suspect_age = (window + 1) > (hb_ms * 2) ?
+			(window + 1) : (hb_ms * 2);
+		int tick = ctx->cfg.tick_interval;
+
+		for (i = 0; i < ctx->peer_count; i++) {
+			const dhac_peer_t *peer = &ctx->peers[i];
+
+			if (!peer->used) {
+				continue;
+			}
+			if (peer->flapping && peer->flapping_until_ms > 0) {
+				deadline_min(&best, peer->flapping_until_ms);
+			}
+			if (peer->alive && peer->last_seen_ms > 0) {
+				deadline_min(&best, peer->last_seen_ms + suspect_age);
+			} else if (!peer->alive && !peer->dead_declared) {
+				deadline_min(&best, peer->last_probe_ms + probe_interval);
+			}
+		}
+
+		/* never-seen configured members warning timer */
+		if (ctx->started_ms && ctx->cfg.member_count > 1 &&
+			dhac_alive_count((dhac_ctx_t *)ctx) == ctx->cfg.member_count - 1) {
+			uint64_t warn_at = ctx->started_ms + DHAC_NEVER_SEEN_MS;
+
+			if (ctx->now_mono_ms < warn_at) {
+				deadline_min(&best, warn_at);
+			}
+		}
+
+		if (tick < DHAC_TICK_MIN_MS || tick > DHAC_TICK_MAX_MS) {
+			tick = DHAC_DEF_TICK_INTERVAL;
+		}
+		/* handshake/markers tick */
+		deadline_min(&best, ctx->hs.last_tick_ms + (uint64_t)tick);
+		/* heartbeat publication */
+		deadline_min(&best, ctx->last_pulse_ms + hb_ms);
+		/* observer state publication */
+		if (ctx->cfg.observer.enabled && !ctx->cfg.observer.listen_only &&
+			ctx->cfg.observer.interval_ms > 0) {
+			deadline_min(&best, ctx->last_observer_ms +
+						 (uint64_t)ctx->cfg.observer.interval_ms);
+		}
+		/* cap: never sleep past one tick interval (markers need it) */
+		deadline_min(&best, ctx->now_mono_ms + (uint64_t)tick);
+	}
+
+	return best;
+}
+
+uint64_t dhac_engine_tick_until(dhac_ctx_t *ctx, uint64_t now_mono_ms,
+								uint64_t now_wall_ms)
+{
+	dhac_engine_tick(ctx, now_mono_ms, now_wall_ms);
+	return dhac_engine_next_deadline(ctx);
 }
 
 /* ========================================================================= */

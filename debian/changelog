@@ -1,3 +1,22 @@
+libdhac (1.0.0-11) unstable; urgency=medium
+
+  * tickless: new dhac_engine_next_deadline() and dhac_engine_tick_until()
+    (exported as DHAC_1.1). An OBSERVER host can sleep until the earliest
+    availability expiry instead of polling every 50 ms; UINT64_MAX means idle.
+    A MEMBER deadline is capped at one tick_interval so the tick-quantized
+    recovery markers (dead_master_tick) and rejoin gates are unaffected.
+  * observer: on_peer_telemetry is now edge-triggered -- emitted right after
+    dhac_engine_on_packet() on a fresh packet and from the tick only on the
+    availability 1 -> 0 transition. A steady tick no longer calls back, which
+    also removes ~20x cgo calls per second for a Go proxy.
+  * internal: dhac_obs_entry_t gained a `dirty` flag; dhac_engine_tick() and
+    the MEMBER mechanics are unchanged.
+  * tests: new test_tickless (idle deadline, exact expiry, no callback on idle
+    tick, MEMBER cap); test_listener still passes under edge-triggered
+    telemetry.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Mon, 22 Dec 2026 12:00:00 +0300
+
 libdhac (1.0.0-10) unstable; urgency=medium
 
   * safe-mode: set_safe_mode() and the engine tick now emit OBSERVER_STATE

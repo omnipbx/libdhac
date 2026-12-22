@@ -28,10 +28,16 @@ libdhac ведёт локальную картину узлов — доступ
 2. `dhac_ctx_create()` создаёт контекст (без `send_udp` — слушателю он не нужен).
 3. Каждый принятый UDP-датаграмм отдаётся в
    `dhac_engine_on_packet(ctx, 1, ...)` (канал `1` = observer).
-4. Раз в 50 мс вызывается `dhac_engine_tick()` — он крутит failure detector и
-   гистерезис доступности (`dead_misses` / `recover_pulses`).
-5. libdhac вызывает `on_peer_telemetry`; мост `bridge.c` переадресует данные в
-   `goTelemetry`, который обновляет карту `gProxy`.
+4. Планировщик **tickless**: вместо фиксированного тика каждые 50 мс хост
+   спрашивает `dhac_engine_next_deadline(ctx)` и спит до ближайшего дедлайна
+   (экспирация доступности ближайшего пира). `UINT64_MAX` = «нечего ждать» —
+   планировщик засыпает до следующего пакета. Тик выполняется через
+   `dhac_engine_tick_until()`. Для OBSERVER это полный tickless; для MEMBER
+   дедлайн ограничен одним `tick_interval`.
+5. `on_peer_telemetry` — **edge-triggered**: вызывается сразу после
+   `dhac_engine_on_packet()` на свежий пакет и из тика только на переходе
+   доступности `1 -> 0`. Ровный тик больше не вызывает callback. Мост
+   `bridge.c` переадресует данные в `goTelemetry`, обновляющий карту `gProxy`.
 
 ```mermaid
 sequenceDiagram
@@ -40,10 +46,13 @@ sequenceDiagram
     participant Lib as libdhac
     FS->>Go: UDP OBSERVER_STATE
     Go->>Lib: dhac_engine_on_packet chan=1
-    Lib->>Go: on_peer_telemetry
+    Lib->>Go: on_peer_telemetry edge
     Go->>Go: обновление карты узлов
-    Go->>Lib: dhac_engine_tick каждые 50 мс
-    Lib->>Go: on_peer_telemetry доступность
+    Go->>Lib: dhac_engine_next_deadline
+    Lib->>Go: deadline или UINT64_MAX
+    Note over Go,Lib: сон до дедлайна
+    Go->>Lib: dhac_engine_tick_until
+    Lib->>Go: on_peer_telemetry 1 в 0
 ```
 
 ## Сборка

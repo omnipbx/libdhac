@@ -320,13 +320,48 @@ func main() {
 
 	start := time.Now()
 
-	// 3. Tick loop: drives the failure detector and the availability
-	//    hysteresis (dead_misses / recover_pulses).
+	// 3. Tickless scheduler. Instead of a fixed 50 ms ticker, ask the engine
+	//    when it next needs a tick and sleep until then. A listen-only observer
+	//    is fully tickless: the deadline is the availability expiry of the
+	//    nearest peer, or UINT64_MAX when there is nothing to watch (the
+	//    scheduler then blocks until the receive loop re-arms it). engMu
+	//    serializes all engine calls (single-threaded contract per ctx).
+	var engMu sync.Mutex
+	rearm := make(chan struct{}, 1)
+
 	go func() {
-		t := time.NewTicker(50 * time.Millisecond)
-		defer t.Stop()
-		for range t.C {
-			C.dhac_engine_tick(ctx, monoMs(start), wallMs())
+		timer := time.NewTimer(time.Hour)
+		defer timer.Stop()
+		for {
+			engMu.Lock()
+			dl := uint64(C.dhac_engine_next_deadline(ctx))
+			engMu.Unlock()
+
+			if dl == ^uint64(0) {
+				/* idle: wait for a packet or an external state change */
+				<-rearm
+				continue
+			}
+			now := uint64(monoMs(start))
+			var wait time.Duration
+			if dl > now {
+				wait = time.Duration(dl-now) * time.Millisecond
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+			select {
+			case <-timer.C:
+				engMu.Lock()
+				C.dhac_engine_tick_until(ctx, monoMs(start), wallMs())
+				engMu.Unlock()
+			case <-rearm:
+				/* deadlines changed: recompute */
+			}
 		}
 	}()
 
@@ -355,10 +390,18 @@ func main() {
 			continue
 		}
 		cip := C.CString(src.IP.String())
+		engMu.Lock()
 		rc := C.dhac_engine_on_packet(ctx, 1,
 			(*C.uchar)(unsafe.Pointer(&buf[0])), C.size_t(n),
 			cip, C.uint16_t(src.Port), monoMs(start), wallMs())
+		engMu.Unlock()
 		C.free(unsafe.Pointer(cip))
+
+		/* a packet may have changed the next deadline: re-arm the scheduler */
+		select {
+		case rearm <- struct{}{}:
+		default:
+		}
 
 		if rc != C.DHAC_PKT_ACCEPTED {
 			log.Printf("packet from %s dropped (status=%d)", src.IP, int(rc))

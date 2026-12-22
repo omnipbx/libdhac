@@ -221,6 +221,7 @@ typedef struct dhac_obs_entry {
 	int      misses;
 	int      hits;
 	int      available;
+	uint8_t  dirty;      /* 1 = state/metrics changed since last on_peer_telemetry */
 	uint8_t  flags;
 	uint8_t  setid;
 	uint32_t interval;

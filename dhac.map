@@ -64,7 +64,18 @@ DHAC_1.0 {
 
 		/* water-filling (dhac_waterfill.h) */
 		dhac_waterfill;
+};
+
+/*
+	* Tickless scheduling (dhac.h). Additive: existing consumers keep resolving
+	* the DHAC_1.0 symbols; only the two new functions are versioned DHAC_1.1.
+	* `local: *;` lives in the newest node so internals stay hidden.
+	*/
+DHAC_1.1 {
+	global:
+		dhac_engine_next_deadline;
+		dhac_engine_tick_until;
 
 	local:
 		*;
-};
+} DHAC_1.0;

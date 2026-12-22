@@ -480,8 +480,28 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 										const char *src_ip, uint16_t src_port,
 										uint64_t now_mono_ms, uint64_t now_wall_ms);
 
-/* Periodic engine tick (host calls every 50-100 ms) */
+/* Periodic engine tick (host calls every 50-100 ms in polling mode) */
 void dhac_engine_tick(dhac_ctx_t *ctx, uint64_t now_mono_ms, uint64_t now_wall_ms);
+
+/*
+ * Tickless support: return the earliest monotonic timestamp (ms) at which the
+ * engine needs dhac_engine_tick() to run, or UINT64_MAX when idle (the host may
+ * sleep until the next incoming UDP packet or local state change).
+ *
+ * Fully tickless only for DHAC_NODE_OBSERVER. A MEMBER node still advances its
+ * recovery markers per tick, so its deadline is capped at one tick_interval --
+ * the host never sleeps past the configured tick cadence and the MEMBER
+ * mechanics are identical to the polling model.
+ */
+uint64_t dhac_engine_next_deadline(const dhac_ctx_t *ctx);
+
+/*
+ * Convenience wrapper for tickless hosts (especially cgo): execute one engine
+ * tick at (now_mono_ms, now_wall_ms) and return dhac_engine_next_deadline(ctx)
+ * in a single call.
+ */
+uint64_t dhac_engine_tick_until(dhac_ctx_t *ctx, uint64_t now_mono_ms,
+								uint64_t now_wall_ms);
 
 /* Park the node (maintenance intent) and force SAFE_MODE */
 void dhac_ctx_set_maintenance(dhac_ctx_t *ctx, int intent);

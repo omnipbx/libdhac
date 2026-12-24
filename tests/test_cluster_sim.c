@@ -54,7 +54,8 @@ static uint64_t g_now;
 static const char *g_src_override = NULL;
 
 #define QCAP (NTOT * NTOT * 8)
-typedef struct { int src, dst, channel; size_t len; uint8_t buf[DHAC_PULSE_MAX_LEN]; } pkt_t;
+/* the virtual wire carries sealed datagrams, larger than a plaintext pulse */
+typedef struct { int src, dst, channel; size_t len; uint8_t buf[DHAC_SEC_WIRE_MAX]; } pkt_t;
 static pkt_t g_q[QCAP];
 static int g_qn;
 
@@ -181,6 +182,14 @@ static void cb_telemetry(void *ud, const char *uuid, uint32_t peer_id,
 
 /* ---- configuration ----------------------------------------------------- */
 
+/*
+ * Monotonic boot nonce: the encrypted envelope treats a strictly greater
+ * sender boot as a real restart, so every (re)created context must get a
+ * nonce larger than any previous one. A process-wide counter models the
+ * persisted source a real host supplies.
+ */
+static uint64_t g_boot_nonce;
+
 static void fill_member_cfg(dhac_config_t *c, int idx)
 {
 	int k;
@@ -191,6 +200,7 @@ static void fill_member_cfg(dhac_config_t *c, int idx)
 	strcpy(c->self_ip, g_ip[idx]);
 	strcpy(c->group_name, "testgrp");
 	strcpy(c->security_key, "seckey");
+	c->boot_nonce = ++g_boot_nonce;
 
 	c->desired_masters = 6;
 	c->min_slaves = 2;
@@ -226,6 +236,7 @@ static void fill_observer_cfg(dhac_config_t *c)
 	strcpy(c->self_uuid, g_uuid[OBS]);
 	strcpy(c->self_ip, g_ip[OBS]);
 	strcpy(c->group_name, "testgrp");
+	c->boot_nonce = ++g_boot_nonce;
 	c->observer.enabled = 1;
 	c->observer.port = 4097;
 	c->observer.interval_ms = 1000;

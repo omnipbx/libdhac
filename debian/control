@@ -2,7 +2,7 @@ Source: libdhac
 Section: libs
 Priority: optional
 Maintainer: OmniPBX Maintainers <maintainers@omnipbx.example>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), pkg-config, libsodium-dev, liblz4-dev
 Standards-Version: 4.6.0
 Rules-Requires-Root: no
 Homepage: https://example.invalid/libdhac

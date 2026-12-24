@@ -21,6 +21,8 @@
 #include "dhac_wire.h"
 #include "dhac_crypto.h"
 #include "dhac_waterfill.h"
+#include "dhac_secure.h"
+#include "dhac_codec.h"
 
 /* ---- small helpers ----------------------------------------------------- */
 
@@ -252,6 +254,12 @@ struct dhac_ctx {
 	uint8_t observer_key[32];
 	int observer_key_set;
 
+	/* encrypted v3 envelope: one crypto profile per channel (0 cluster, 1 observer) */
+	dhac_sec_ctx_t sec;
+	unsigned sec_ready;     /* bitmask: 1 << channel has a usable profile */
+	uint64_t sec_boot;      /* boot epoch fed to both profiles (nonce part) */
+	uint32_t sec_gen;       /* bumped on reload so a re-key never reuses a nonce */
+
 	uint8_t cfg_hash[8];
 	int cfg_hash_set;
 	char cfg_hash_hex[DHAC_HASH_HEX_LEN];
@@ -344,5 +352,27 @@ void dhac_fire_event(dhac_ctx_t *ctx, dhac_event_type_t type,
 					 dhac_state_t old_state, dhac_state_t new_state,
 					 const char *peer_uuid, uint32_t peer_node_id,
 					 const char *reason);
+
+/*
+ * Encrypted v3 envelope helpers (dhac_secure.c), wired into the TX/RX paths.
+ *
+ * dhac_wire_seal(): wrap an already-encoded inner pulse into the AEAD envelope
+ * on the given channel. Returns 0 and sets *out_len on success; returns
+ * DHAC_SEC_E_UNAVAILABLE when the channel has no profile (e.g. a build without
+ * libsodium), signalling the caller to fall back to a plaintext pulse; any
+ * other negative dhac_sec_err_t is a hard error and the datagram is dropped.
+ *
+ * dhac_wire_open(): unwrap an incoming datagram. When it carries the envelope
+ * magic it is authenticated/decrypted into `inner` and *out points at `inner`;
+ * otherwise (plaintext / in-process injection) *out points at the input buffer
+ * and the bytes are passed through untouched. Returns 0 or a negative error.
+ */
+int dhac_wire_seal(dhac_ctx_t *ctx, int channel, uint8_t msg_type,
+				   const uint8_t *inner, size_t inner_len,
+				   uint8_t *out, size_t cap, size_t *out_len);
+int dhac_wire_open(dhac_ctx_t *ctx, int channel, const uint8_t *in, size_t in_len,
+				   uint8_t *inner, size_t inner_cap,
+				   const uint8_t **out, size_t *out_len,
+				   uint8_t *out_proto_ver, uint8_t *out_msg_type);
 
 #endif /* _DHAC_INTERNAL_H_ */

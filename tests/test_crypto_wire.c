@@ -14,6 +14,7 @@
 
 #include "dhac_wire.h"
 #include "dhac_crypto.h"
+#include "dhac_topo.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -254,6 +255,87 @@ static void test_dest_unknown_ver(void)
 	CHECK(p.dest_raw && p.dest_raw[0] == 3, "raw DEST payload contents");
 }
 
+static void test_topo(void)
+{
+	uint8_t tlv[64];
+	uint8_t pkt[DHAC_PULSE_MAX_LEN];
+	dhac_tlv_builder_t b;
+	dhac_pulse_t p;
+	dhac_pulse_fields_t f;
+	size_t tlv_len, pkt_len;
+	dhac_topo_t id = DHAC_TOPO_PACK(3, 5, 62);
+
+	CHECK(DHAC_TOPO_REGION(id) == 3 && DHAC_TOPO_AZ(id) == 5 &&
+		  DHAC_TOPO_SLOT(id) == 62, "topo pack/unpack fields");
+	CHECK(id == (dhac_topo_t)((3u << 12) | (5u << 8) | 62u), "topo packed value");
+	CHECK(DHAC_TOPO_IS_VALID(id) && !DHAC_TOPO_IS_VALID(DHAC_TOPO_INVALID),
+		  "topo validity macro");
+
+	dhac_tlv_builder_init(&b, tlv, sizeof(tlv));
+	CHECK(dhac_tlv_add_topo(&b, id, DHAC_TOPO_TYPE_SLOT) == 0, "add TOPO TLV");
+	tlv_len = b.used;
+
+	fill_fields(&f, DHAC_MSG_PULSE);
+	CHECK(dhac_pulse_encode(pkt, sizeof(pkt), &f, tlv, tlv_len, KEY, sizeof(KEY),
+							&pkt_len) == 0, "encode PULSE with TOPO");
+	CHECK(dhac_pulse_decode(pkt, pkt_len, KEY, sizeof(KEY), &p) == DHAC_PULSE_OK,
+		  "decode PULSE with TOPO");
+	CHECK(p.has_topo, "TOPO TLV parsed");
+	CHECK(p.topo_id == id, "topo_id round-trip");
+	CHECK(p.topo_type == DHAC_TOPO_TYPE_SLOT, "topo_type round-trip");
+
+	/* proxy kind round-trip */
+	dhac_tlv_builder_init(&b, tlv, sizeof(tlv));
+	CHECK(dhac_tlv_add_topo(&b, DHAC_TOPO_PACK(0, 0, DHAC_PROXY_SLOT_BASE),
+							DHAC_TOPO_TYPE_AZ_PROXY) == 0,
+		  "add TOPO TLV (az-proxy)");
+	tlv_len = b.used;
+	CHECK(dhac_pulse_encode(pkt, sizeof(pkt), &f, tlv, tlv_len, KEY, sizeof(KEY),
+							&pkt_len) == 0, "encode PULSE with proxy TOPO");
+	CHECK(dhac_pulse_decode(pkt, pkt_len, KEY, sizeof(KEY), &p) == DHAC_PULSE_OK,
+		  "decode PULSE with proxy TOPO");
+	CHECK(p.topo_type == DHAC_TOPO_TYPE_AZ_PROXY, "az-proxy topo_type round-trip");
+
+	/* backward compat: a legacy 2-byte TOPO (no type) reads as SLOT */
+	dhac_tlv_builder_init(&b, tlv, sizeof(tlv));
+	CHECK(dhac_tlv_add_u16(&b, DHAC_TLV_TOPO, id) == 0, "add legacy 2-byte TOPO");
+	tlv_len = b.used;
+	CHECK(dhac_pulse_encode(pkt, sizeof(pkt), &f, tlv, tlv_len, KEY, sizeof(KEY),
+							&pkt_len) == 0, "encode PULSE with legacy TOPO");
+	CHECK(dhac_pulse_decode(pkt, pkt_len, KEY, sizeof(KEY), &p) == DHAC_PULSE_OK,
+		  "decode PULSE with legacy TOPO");
+	CHECK(p.topo_id == id && p.topo_type == DHAC_TOPO_TYPE_SLOT,
+		  "legacy TOPO defaults to slot kind");
+}
+
+static void test_node(void)
+{
+	uint8_t tlv[64];
+	uint8_t pkt[DHAC_PULSE_MAX_LEN];
+	dhac_tlv_builder_t b;
+	dhac_pulse_t p;
+	dhac_pulse_fields_t f;
+	size_t tlv_len, pkt_len;
+	const char *uuid = "01a06698e9487caea40c7889ba000101";
+
+	dhac_tlv_builder_init(&b, tlv, sizeof(tlv));
+	CHECK(dhac_tlv_add_node(&b, 0xAABBCCDDu, uuid, "192.168.92.101") == 0,
+		  "add NODE TLV");
+	CHECK(dhac_tlv_add_node(&b, 1, "short", "10.0.0.1") == -1,
+		  "NODE TLV rejects a short uuid");
+	tlv_len = b.used;
+
+	fill_fields(&f, DHAC_MSG_PULSE);
+	CHECK(dhac_pulse_encode(pkt, sizeof(pkt), &f, tlv, tlv_len, KEY, sizeof(KEY),
+							&pkt_len) == 0, "encode PULSE with NODE");
+	CHECK(dhac_pulse_decode(pkt, pkt_len, KEY, sizeof(KEY), &p) == DHAC_PULSE_OK,
+		  "decode PULSE with NODE");
+	CHECK(p.has_node, "NODE TLV parsed");
+	CHECK(p.node_claimed_id == 0xAABBCCDDu, "node_id round-trip");
+	CHECK(!strcmp(p.node_uuid, uuid), "node uuid round-trip");
+	CHECK(!strcmp(p.node_ip, "192.168.92.101"), "node ip round-trip");
+}
+
 static void test_legacy_detect(void)
 {
 	uint8_t legacy[16];
@@ -269,6 +351,8 @@ int main(void)
 	test_roundtrip();
 	test_dest_subs();
 	test_dest_unknown_ver();
+	test_topo();
+	test_node();
 	test_legacy_detect();
 
 	printf("\n%s\n", g_fail ? "FAILURES" : "ALL PASSED");

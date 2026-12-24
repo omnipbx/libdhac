@@ -69,13 +69,43 @@ DHAC_1.0 {
 /*
 	* Tickless scheduling (dhac.h). Additive: existing consumers keep resolving
 	* the DHAC_1.0 symbols; only the two new functions are versioned DHAC_1.1.
-	* `local: *;` lives in the newest node so internals stay hidden.
 	*/
 DHAC_1.1 {
 	global:
 		dhac_engine_next_deadline;
 		dhac_engine_tick_until;
+} DHAC_1.0;
+
+/*
+	* Encrypted v3 envelope (dhac_secure.h). Additive: the codec version stays 3
+	* but v3 is now always encrypted (no plaintext pulse). `local: *;` lives in
+	* the newest node so internals stay hidden.
+	*/
+DHAC_1.2 {
+	global:
+		dhac_sec_ctx_init;
+		dhac_sec_profile_set_key;
+		dhac_sec_profile_rotate;
+		dhac_sec_profile_set_boot;
+		dhac_sec_pack;
+		dhac_sec_unpack;
+		dhac_sec_replay_check;
+} DHAC_1.1;
+
+/*
+	* Multi-codec registry and transport mux header (dhac_codec.h / codec3.h).
+	* Additive: proto_ver 0x30 (codec3) is the encrypted v3 codec; future
+	* layers register alongside it. `local: *;` lives in the newest node.
+	*/
+DHAC_1.3 {
+	global:
+		dhac_codec_lookup;
+		dhac_codec_register;
+		dhac_codec_layer_known;
+		dhac_mux_write;
+		dhac_mux_parse;
+		dhac_codec3_ops;
 
 	local:
 		*;
-} DHAC_1.0;
+} DHAC_1.2;

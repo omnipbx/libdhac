@@ -32,6 +32,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "dhac_topo.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -308,6 +310,21 @@ typedef struct dhac_config {
 	 * contexts, but the host SHOULD pass a fresh nonce per creation/reload.
 	 */
 	uint64_t boot_nonce;
+
+	/*
+	 * v1.2+ topology identity (spec 300): FS<Region:0-F><AZ:0-F><Slot:00-3F>
+	 * packed into 16 bits (dhac_topo.h). Carried in every codec-0x30 pulse as
+	 * the TOPO TLV (DHAC_TLV_TOPO). DHAC_TOPO_INVALID (0xFFFF) = not set.
+	 */
+	dhac_topo_t topo;
+
+	/*
+	 * v1.2+ node kind carried with the TopoID (dhac_topo.h): what the TopoID
+	 * names. DHAC_TOPO_TYPE_SLOT for a FreeSWITCH slot; DHAC_TOPO_TYPE_AZ_PROXY
+	 * / DHAC_TOPO_TYPE_REGION_PROXY for the geo-DR daemons. Emitted as the type
+	 * byte of the TOPO TLV. Orthogonal to region/az/slot.
+	 */
+	uint8_t topo_type;
 } dhac_config_t;
 
 /*

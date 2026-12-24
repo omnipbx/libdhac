@@ -1,3 +1,109 @@
+libdhac (1.1.0-3) unstable; urgency=medium
+
+  * topo: the TOPO TLV (0x0D) now carries a node kind byte after the 16-bit
+    TopoID: value = topo_id(2, big-endian) | type(1). New dhac_topo.h kinds
+    DHAC_TOPO_TYPE_SLOT (0), DHAC_TOPO_TYPE_AZ_PROXY (1) and
+    DHAC_TOPO_TYPE_REGION_PROXY (2). dhac_config_t gained `topo_type` (default
+    DHAC_TOPO_TYPE_SLOT); the decoder exposes `topo_type`. A legacy two-byte
+    TOPO TLV (no type byte) is accepted and read as a slot node, so mixed
+    clusters stay compatible. Build it with dhac_tlv_add_topo(b, topo_id, type).
+    test_crypto_wire covers slot, az-proxy and the legacy two-byte form.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Wed, 24 Dec 2026 20:30:00 +0300
+
+libdhac (1.1.0-2) unstable; urgency=medium
+
+  * wire: new NODE TLV (DHAC_TLV_NODE 0x0E, non-critical) carrying the sender's
+    identity for external observers: node_id(4) | uuid(16, binary normalized
+    switchs_uuid) | af(1) | ip(4|16). dhac_tlv_add_node() builds it from the
+    normalized uuid and the textual sender address; the decoder exposes
+    has_node / node_claimed_id / node_uuid / node_ip. Emitted alongside TOPO in
+    every codec-0x30 pulse (PULSE / OBSERVER_STATE / PROBE_REQ / PROBE_REP) so
+    an az-proxy can name/address nodes without its own member table.
+    test_crypto_wire asserts the round-trip.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Mon, 22 Dec 2026 21:00:00 +0300
+
+libdhac (1.1.0-1) unstable; urgency=medium
+
+  * topo: new dhac_topo.h with dhac_topo_t (16-bit TopoID
+    FS<Region:0-F><AZ:0-F><Slot:00-3F>) and the DHAC_TOPO_PACK/REGION/AZ/SLOT
+    helpers. dhac_config_t gained a `topo` field, appended after boot_nonce
+    (ABI-safe via struct_size; default DHAC_TOPO_INVALID).
+  * wire: new TOPO TLV (DHAC_TLV_TOPO 0x0D, u16 big-endian) emitted in EVERY
+    codec-0x30 pulse (PULSE / OBSERVER_STATE / PROBE_REQ / PROBE_REP); the
+    decoder exposes has_topo / topo_id. test_crypto_wire asserts the
+    pack/unpack round-trip.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Mon, 22 Dec 2026 20:30:00 +0300
+
+libdhac (1.1.0-0) unstable; urgency=medium
+
+  * codec: the current v3 codec is extracted as proto_ver 0x30 (layer 0x3,
+    revision 0) and driven through a new multi-codec registry (dhac_codec.h).
+    The engine dispatches by proto_ver after a single mux-header read; future
+    layers (0x31/0x4x/0x5x) register via dhac_codec_register() without any
+    engine change. dhac_codec3.c/h expose the 0x30 codec as dhac_codec3_ops
+    (NEEDS_ENVELOPE, no own auth); dhac_compat.h keeps deprecated static inline
+    dhac_pulse_pack_v3/unpack_v3 facades.
+  * wire: the envelope now starts with a transport mux header (6B):
+    magic "DH" | proto_ver | msg_type | payload_len, then the AEAD section
+    key_id|channel|node_id, the 24B nonce, the ciphertext and the 16B tag.
+    AAD = mux header + aead header (9B), so proto_ver, msg_type, key_id and
+    channel are authenticated. The COMPRESSED flag moved into the encrypted
+    payload ([ts|flags|orig_len|codec]); only the codec bytes are LZ4-compressed.
+  * map: new DHAC_1.3 node (dhac_codec_*, dhac_mux_*, dhac_codec3_ops);
+    `local: *;` moved here from DHAC_1.2.
+  * tests: test_secure updated for the mux header (proto_ver check, msg_type
+    round-trip, authenticated mux tamper); test_cluster_sim transports the new
+    framing end-to-end.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Mon, 22 Dec 2026 17:10:00 +0300
+
+libdhac (1.0.0-12) unstable; urgency=medium
+
+  * secure: new encrypted v3 envelope (dhac_secure.h, exported as DHAC_1.2).
+    The codec version stays 3 -- v3 IS the encrypted protocol, there is no
+    plaintext pulse. The envelope wraps the inner v3 TLV payload:
+    TX = codec -> [LZ4] -> XChaCha20-Poly1305; RX = AEAD -> [LZ4] -> codec.
+    Wire layout: 5-byte open header (magic 0xF5 | ver<<4|flags | key_id |
+    channel | node_id), 24-byte nonce (node_id | boot BE64 | seq BE64 |
+    reserved), ciphertext (ts BE64 | orig_len BE16 | codec), 16-byte tag.
+    The header (incl. the channel byte) is the AEAD AAD, so the two sockets
+    (cluster=0 / observer=1) live in separate crypto domains.
+  * secure: per-channel dhac_sec_profile_t with its own key, prev_key/key_id
+    for rotation, boot epoch, tx_seq and a per-sender sliding replay window
+    (64-bit bitmap, WINDOW=64). The replay window is committed only AFTER a
+    successful Poly1305 check (commit-after-auth); the pre-check is a
+    best-effort DoS filter. A strictly greater sender `boot` is accepted as a
+    real restart; a smaller one is rejected as a previous incarnation.
+  * secure: libsodium is optional (-DDHAC_HAVE_SODIUM); without it
+    pack/unpack return DHAC_SEC_E_UNAVAILABLE and the library still builds.
+    LZ4 is optional (-DDHAC_HAVE_LZ4); without it compression is skipped.
+    Both are auto-detected via pkg-config in the Makefile.
+  * engine: the TX paths (send_pulse, send_observer_state, PROBE_REQ/REP)
+    now seal the encoded pulse into the envelope via dhac_wire_seal(); the
+    RX paths (dhac_engine_on_packet member/observer) authenticate and unwrap
+    via dhac_wire_open() before the TLV decode. A datagram whose first byte
+    is not the envelope magic (0xF5) is passed through as plaintext, so
+    in-process injection and sodium-less builds keep working; a build with
+    libsodium always emits sealed pulses. Envelope errors are mapped onto the
+    existing DHAC_PKT_DROP_* / stats counters (record_sec_error).
+  * engine: per-channel profiles are built in dhac_ctx_create() and rebuilt on
+    dhac_ctx_reload() (sec_setup). The sender's 1-byte wire id is its member
+    slot (a pure listener takes the top slot); the boot epoch comes from
+    cfg.boot_nonce when supplied, else from boot_id^node_id. Reload bumps a
+    generation so a re-key never reuses a (boot, seq) nonce. A host SHOULD
+    supply a strictly increasing boot_nonce: the receiver treats only a
+    strictly greater sender boot as a real restart.
+  * tests: new test_secure (round-trip, exact replay, in-window reorder,
+    wrong key, wrong channel, ciphertext tamper, sender restart, key
+    rotation with prev_key, staleness). test_cluster_sim now transports
+    sealed datagrams end-to-end (monotonic boot_nonce per (re)created node).
+  * map: new DHAC_1.2 version node; `local: *;` moved here from DHAC_1.1.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Mon, 22 Dec 2026 13:20:00 +0300
+
 libdhac (1.0.0-11) unstable; urgency=medium
 
   * tickless: new dhac_engine_next_deadline() and dhac_engine_tick_until()

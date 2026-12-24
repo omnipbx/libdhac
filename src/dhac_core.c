@@ -365,6 +365,19 @@ static void dhac_log(dhac_ctx_t *ctx, dhac_log_level_t level, const char *fmt, .
 	ctx->cbs.log(ctx->ud, level, msg);
 }
 
+/*
+	* NODE TLV (0x0E): the sender's identity for external observers (az-proxy) —
+	* node_id + the normalized uuid + the iface_ip it actually sends from. Skipped
+	* when the identity or the address is unset, or the address is not valid IPv4.
+	*/
+static void emit_node_tlv(dhac_ctx_t *ctx, dhac_tlv_builder_t *b)
+{
+	if (DHAC_ZSTR(ctx->uuid_norm) || DHAC_ZSTR(ctx->cfg.self_ip)) {
+		return;
+	}
+	dhac_tlv_add_node(b, ctx->node_id, ctx->uuid_norm, ctx->cfg.self_ip);
+}
+
 /* ========================================================================= */
 /* Transport send helpers (host-owned sockets)                               */
 /* ========================================================================= */
@@ -451,6 +464,166 @@ static void send_to_observers(dhac_ctx_t *ctx, const uint8_t *buf, size_t len)
 		port = t->port ? t->port : ctx->cfg.observer.port;
 		ctx->cbs.send_udp(ctx->ud, 1, t->node_ip, port, buf, len);
 	}
+}
+
+/* ========================================================================= */
+/* Encrypted v3 envelope (dhac_secure.h)                                     */
+/* ========================================================================= */
+
+/*
+ * A sender is addressed on the wire by a 1-byte id that indexes the per-sender
+ * replay table. Members map to their slot in the configured member list (0..
+ * member_count-1); a pure listener (no member list) takes the top slot, which a
+ * real cluster of at most DHAC_MAX_NODES-1 members leaves free.
+ */
+static uint8_t sec_self_slot(dhac_ctx_t *ctx)
+{
+	int i;
+
+	for (i = 0; i < ctx->cfg.member_count && i < DHAC_MAX_NODES; i++) {
+		char norm[65];
+		uint32_t nid;
+
+		if (dhac_identity_derive(ctx->cfg.members[i].node_uuid, norm,
+								 sizeof(norm), &nid) >= 0 &&
+			nid == ctx->node_id) {
+			return (uint8_t)i;
+		}
+	}
+	return (uint8_t)(DHAC_SEC_MAX_PEERS - 1);
+}
+
+/*
+ * (Re)build the per-channel crypto profiles. `bump` advances a generation so a
+ * reload always yields a strictly greater boot epoch and never reuses a nonce
+ * (boot, seq=1) with the previous key. Without libsodium the profiles are left
+ * unused and sec_ready stays 0, so the engine falls back to a plaintext pulse.
+ */
+static void sec_setup(dhac_ctx_t *ctx, int bump)
+{
+	uint64_t base;
+	uint8_t slot;
+
+	dhac_sec_ctx_init(&ctx->sec);
+	ctx->sec_ready = 0;
+
+#ifdef DHAC_HAVE_SODIUM
+	slot = sec_self_slot(ctx);
+	base = (ctx->cfg.struct_size >= sizeof(dhac_config_t) && ctx->cfg.boot_nonce)
+		? ctx->cfg.boot_nonce
+		: (((uint64_t)ctx->boot_id << 16) ^ (uint64_t)ctx->node_id);
+	if (bump) {
+		ctx->sec_boot = base + (uint64_t)(++ctx->sec_gen);
+	} else {
+		ctx->sec_gen = 0;
+		ctx->sec_boot = base;
+	}
+
+	if (ctx->group_key_set) {
+		dhac_sec_profile_t *p = &ctx->sec.prof[DHAC_SEC_CHANNEL_CLUSTER];
+
+		if (dhac_sec_profile_set_key(p, DHAC_SEC_CHANNEL_CLUSTER, 1,
+									 ctx->group_key) == DHAC_SEC_OK &&
+			dhac_sec_profile_set_proto(p, DHAC_PROTO_V3_0) == DHAC_SEC_OK &&
+			dhac_sec_profile_set_boot(p, slot, ctx->sec_boot) == DHAC_SEC_OK) {
+			ctx->sec_ready |= (1u << DHAC_SEC_CHANNEL_CLUSTER);
+		}
+	}
+	if (ctx->observer_key_set) {
+		dhac_sec_profile_t *p = &ctx->sec.prof[DHAC_SEC_CHANNEL_OBSERVER];
+
+		if (dhac_sec_profile_set_key(p, DHAC_SEC_CHANNEL_OBSERVER, 1,
+									 ctx->observer_key) == DHAC_SEC_OK &&
+			dhac_sec_profile_set_proto(p, DHAC_PROTO_V3_0) == DHAC_SEC_OK &&
+			dhac_sec_profile_set_boot(p, slot, ctx->sec_boot) == DHAC_SEC_OK) {
+			ctx->sec_ready |= (1u << DHAC_SEC_CHANNEL_OBSERVER);
+		}
+	}
+#else
+	(void)bump;
+	(void)base;
+	(void)slot;
+#endif
+}
+
+int dhac_wire_seal(dhac_ctx_t *ctx, int channel, uint8_t msg_type,
+				   const uint8_t *inner, size_t inner_len,
+				   uint8_t *out, size_t cap, size_t *out_len)
+{
+	if (!ctx || channel < 0 || channel >= DHAC_SEC_CHANNELS) {
+		return DHAC_SEC_E_ARG;
+	}
+	if (!((ctx->sec_ready >> channel) & 1u)) {
+		return DHAC_SEC_E_UNAVAILABLE;   /* no profile: caller sends plaintext */
+	}
+	return dhac_sec_pack(&ctx->sec.prof[channel], msg_type, inner, inner_len,
+						 ctx->now_wall_ms, out, cap, out_len);
+}
+
+int dhac_wire_open(dhac_ctx_t *ctx, int channel, const uint8_t *in, size_t in_len,
+				   uint8_t *inner, size_t inner_cap,
+				   const uint8_t **out, size_t *out_len,
+				   uint8_t *out_proto_ver, uint8_t *out_msg_type)
+{
+	if (!ctx || !in || !out || !out_len) {
+		return DHAC_SEC_E_ARG;
+	}
+	if (in_len >= 2 && in[0] == DHAC_MUX_MAGIC0 && in[1] == DHAC_MUX_MAGIC1) {
+		int r;
+
+		if (channel < 0 || channel >= DHAC_SEC_CHANNELS) {
+			return DHAC_SEC_E_ARG;
+		}
+		if (!((ctx->sec_ready >> channel) & 1u)) {
+			return DHAC_SEC_E_UNAVAILABLE;
+		}
+		r = dhac_sec_unpack(&ctx->sec.prof[channel], in, in_len,
+							ctx->now_wall_ms, inner, inner_cap, out_len,
+							NULL, out_msg_type);
+		if (r != DHAC_SEC_OK) {
+			return r;
+		}
+		if (out_proto_ver) {
+			*out_proto_ver = ctx->sec.prof[channel].proto_ver;
+		}
+		*out = inner;
+		return 0;
+	}
+	/* not an envelope: plaintext (in-process injection / sodium-less build) */
+	*out = in;
+	*out_len = in_len;
+	if (out_proto_ver) {
+		*out_proto_ver = DHAC_PROTO_V3_0;
+	}
+	if (out_msg_type) {
+		*out_msg_type = 0;
+	}
+	return 0;
+}
+
+/*
+	* Wrap an encoded inner pulse for `channel`. Returns the wire pointer to send
+	* (`sealed` on success, or `inner` when no profile is available, i.e. a
+	* sodium-less build) and stores the wire length in *wlen. Returns NULL on a
+	* hard envelope error (overflow / unavailable profile with the envelope magic
+	* already expected), so the caller drops the datagram.
+	*/
+static const uint8_t *sec_wrap(dhac_ctx_t *ctx, int channel, uint8_t msg_type,
+							   const uint8_t *inner, size_t inner_len,
+							   uint8_t *sealed, size_t cap, size_t *wlen)
+{
+	int sr = dhac_wire_seal(ctx, channel, msg_type, inner, inner_len,
+							sealed, cap, wlen);
+
+	if (sr == 0) {
+		return sealed;
+	}
+	if (sr == DHAC_SEC_E_UNAVAILABLE) {
+		*wlen = inner_len;
+		return inner;   /* plaintext fallback */
+	}
+	ctx->stats.garbage_count++;
+	return NULL;
 }
 
 /* ========================================================================= */
@@ -612,12 +785,20 @@ static void fd_tick(dhac_ctx_t *ctx)
 
 		if (peer->probes_left > 0) {
 			if (now - peer->last_probe_ms >= probe_interval) {
-				uint8_t buf[DHAC_PULSE_MIN_LEN];
+				uint8_t buf[DHAC_PULSE_MAX_LEN];
+				uint8_t sealed[DHAC_SEC_WIRE_MAX];
+				uint8_t ptlv[64];
+				dhac_tlv_builder_t pb;
 				dhac_pulse_fields_t f;
 				size_t len;
 
 				peer->last_probe_ms = now;
 				peer->probes_left--;
+
+				/* topology identity: always present in every codec-0x30 pulse */
+				dhac_tlv_builder_init(&pb, ptlv, sizeof(ptlv));
+				dhac_tlv_add_topo(&pb, ctx->cfg.topo, ctx->cfg.topo_type);
+				emit_node_tlv(ctx, &pb);
 
 				memset(&f, 0, sizeof(f));
 				f.msg_type = DHAC_MSG_PROBE_REQ;
@@ -628,11 +809,18 @@ static void fd_tick(dhac_ctx_t *ctx)
 				f.ts = ctx->now_wall_ms;
 				f.epoch = ctx->epoch;
 				f.role = dhac_state_to_byte(ctx->state);
-				if (dhac_pulse_encode(buf, sizeof(buf), &f, NULL, 0,
+				if (dhac_pulse_encode(buf, sizeof(buf), &f, pb.buf, pb.used,
 									  ctx->group_key_set ? ctx->group_key : NULL,
 									  ctx->group_key_set ? sizeof(ctx->group_key) : 0,
 									  &len) == 0) {
-					send_to_peer(ctx, peer, buf, len);
+					size_t wlen;
+					const uint8_t *wire = sec_wrap(ctx, DHAC_SEC_CHANNEL_CLUSTER,
+												   f.msg_type, buf, len,
+												   sealed, sizeof(sealed), &wlen);
+
+					if (wire) {
+						send_to_peer(ctx, peer, wire, wlen);
+					}
 				}
 			}
 			continue;
@@ -1561,6 +1749,7 @@ static void refresh_local_metrics(dhac_ctx_t *ctx)
 static void send_pulse(dhac_ctx_t *ctx)
 {
 	uint8_t buf[DHAC_PULSE_MAX_LEN];
+	uint8_t sealed[DHAC_SEC_WIRE_MAX];
 	uint8_t tlv[DHAC_PULSE_MAX_LEN];
 	dhac_tlv_builder_t b;
 	dhac_pulse_fields_t f;
@@ -1570,6 +1759,10 @@ static void send_pulse(dhac_ctx_t *ctx)
 	refresh_local_metrics(ctx);
 
 	dhac_tlv_builder_init(&b, tlv, sizeof(tlv));
+	/* topology identity: always present in every codec-0x30 pulse */
+	dhac_tlv_add_topo(&b, ctx->cfg.topo, ctx->cfg.topo_type);
+	/* sender identity for observers (uuid + iface_ip) */
+	emit_node_tlv(ctx, &b);
 
 	memset(&l, 0, sizeof(l));
 	l.cpu_idle_pct = ctx->load_idle_pct;
@@ -1624,9 +1817,16 @@ static void send_pulse(dhac_ctx_t *ctx)
 						  ctx->group_key_set ? ctx->group_key : NULL,
 						  ctx->group_key_set ? sizeof(ctx->group_key) : 0,
 						  &len) == 0) {
-		send_to_members(ctx, buf, len);
-		ctx->stats.packets_sent++;
-		ctx->last_pulse_ms = ctx->now_mono_ms;
+		size_t wlen;
+		const uint8_t *wire = sec_wrap(ctx, DHAC_SEC_CHANNEL_CLUSTER,
+									   f.msg_type, buf, len,
+									   sealed, sizeof(sealed), &wlen);
+
+		if (wire) {
+			send_to_members(ctx, wire, wlen);
+			ctx->stats.packets_sent++;
+			ctx->last_pulse_ms = ctx->now_mono_ms;
+		}
 	}
 }
 
@@ -1634,6 +1834,7 @@ static void send_pulse(dhac_ctx_t *ctx)
 static void send_observer_state(dhac_ctx_t *ctx)
 {
 	uint8_t buf[DHAC_PULSE_MAX_LEN];
+	uint8_t sealed[DHAC_SEC_WIRE_MAX];
 	uint8_t tlv[DHAC_PULSE_MAX_LEN];
 	dhac_tlv_builder_t b;
 	dhac_pulse_fields_t f;
@@ -1655,6 +1856,10 @@ static void send_observer_state(dhac_ctx_t *ctx)
 	}
 
 	dhac_tlv_builder_init(&b, tlv, sizeof(tlv));
+	/* topology identity: always present in every codec-0x30 pulse */
+	dhac_tlv_add_topo(&b, ctx->cfg.topo, ctx->cfg.topo_type);
+	/* sender identity for observers (uuid + iface_ip) */
+	emit_node_tlv(ctx, &b);
 
 	memset(&l, 0, sizeof(l));
 	l.cpu_idle_pct = ctx->load_idle_pct;
@@ -1744,8 +1949,15 @@ static void send_observer_state(dhac_ctx_t *ctx)
 	if (dhac_pulse_encode(buf, sizeof(buf), &f, b.buf, b.used,
 						  ctx->observer_key, sizeof(ctx->observer_key),
 						  &len) == 0) {
-		send_to_observers(ctx, buf, len);
-		ctx->stats.observer_sent++;
+		size_t wlen;
+		const uint8_t *wire = sec_wrap(ctx, DHAC_SEC_CHANNEL_OBSERVER,
+									   f.msg_type, buf, len,
+									   sealed, sizeof(sealed), &wlen);
+
+		if (wire) {
+			send_to_observers(ctx, wire, wlen);
+			ctx->stats.observer_sent++;
+		}
 	}
 }
 
@@ -1766,6 +1978,28 @@ static dhac_pkt_status_t record_decode_error(dhac_ctx_t *ctx, dhac_pulse_err_t e
 	case DHAC_PULSE_E_TLV:      ctx->stats.malformed_tlv++; return DHAC_PKT_DROP_TLV;
 	case DHAC_PULSE_E_CRITICAL: ctx->stats.critical_tlv++;  return DHAC_PKT_DROP_CRITICAL;
 	default:                    ctx->stats.garbage_count++; return DHAC_PKT_DROP_UNKNOWN;
+	}
+}
+
+/*
+	* Map an envelope (dhac_sec_err_t) error to the same statistics counters and
+	* packet statuses as the inner codec, so a forged/expired envelope is reported
+	* like its plaintext equivalent.
+	*/
+static dhac_pkt_status_t record_sec_error(dhac_ctx_t *ctx, int err)
+{
+	switch (err) {
+	case DHAC_SEC_E_SHORT:   ctx->stats.short_pkt++;     return DHAC_PKT_DROP_SHORT;
+	case DHAC_SEC_E_MAGIC:   ctx->stats.bad_magic++;     return DHAC_PKT_DROP_MAGIC;
+	case DHAC_SEC_E_VER:     ctx->stats.bad_ver++;       return DHAC_PKT_DROP_VER;
+	case DHAC_SEC_E_LEN:     ctx->stats.bad_len++;       return DHAC_PKT_DROP_LEN;
+	case DHAC_SEC_E_AUTH:
+	case DHAC_SEC_E_KEYID:   ctx->stats.hmac_fail++;     return DHAC_PKT_DROP_MAC;
+	case DHAC_SEC_E_REPLAY:  ctx->stats.packets_dup++;   return DHAC_PKT_DROP_DUP;
+	case DHAC_SEC_E_STALE:   ctx->stats.stale_ts++;      return DHAC_PKT_DROP_SKEW;
+	case DHAC_SEC_E_CHANNEL:
+	case DHAC_SEC_E_NODE:    ctx->stats.bad_type++;      return DHAC_PKT_DROP_TYPE;
+	default:                 ctx->stats.garbage_count++; return DHAC_PKT_DROP_UNKNOWN;
 	}
 }
 
@@ -1801,7 +2035,28 @@ static dhac_pkt_status_t observer_on_packet(dhac_ctx_t *ctx,
 	dhac_obs_entry_t *e;
 	int i, ep_n = 0;
 
-	err = dhac_pulse_decode(buf, len, ctx->observer_key, sizeof(ctx->observer_key), &p);
+	{
+		uint8_t inner[DHAC_SEC_MAX_PLAIN];
+		const uint8_t *pay;
+		size_t pay_len;
+		uint8_t proto_ver = 0, mtype = 0;
+		const dhac_codec_ops_t *ops;
+		int sr = dhac_wire_open(ctx, DHAC_SEC_CHANNEL_OBSERVER, buf, len,
+								inner, sizeof(inner), &pay, &pay_len,
+								&proto_ver, &mtype);
+
+		if (sr != 0) {
+			return record_sec_error(ctx, sr);
+		}
+		ops = dhac_codec_lookup(proto_ver);
+		if (!ops) {
+			ctx->stats.bad_ver++;
+			return DHAC_PKT_DROP_VER;
+		}
+		err = (dhac_pulse_err_t)ops->decode(pay, pay_len, &p,
+											ctx->observer_key,
+											sizeof(ctx->observer_key));
+	}
 	if (err != DHAC_PULSE_OK) {
 		return record_decode_error(ctx, err);
 	}
@@ -2143,9 +2398,28 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 		return DHAC_PKT_DROP_TYPE;
 	}
 
-	err = dhac_pulse_decode(buf, len,
-							ctx->group_key_set ? ctx->group_key : NULL,
-							ctx->group_key_set ? sizeof(ctx->group_key) : 0, &p);
+	{
+		uint8_t inner[DHAC_SEC_MAX_PLAIN];
+		const uint8_t *pay;
+		size_t pay_len;
+		uint8_t proto_ver = 0, mtype = 0;
+		const dhac_codec_ops_t *ops;
+		int sr = dhac_wire_open(ctx, DHAC_SEC_CHANNEL_CLUSTER, buf, len,
+								inner, sizeof(inner), &pay, &pay_len,
+								&proto_ver, &mtype);
+
+		if (sr != 0) {
+			return record_sec_error(ctx, sr);
+		}
+		ops = dhac_codec_lookup(proto_ver);
+		if (!ops) {
+			ctx->stats.bad_ver++;
+			return DHAC_PKT_DROP_VER;
+		}
+		err = (dhac_pulse_err_t)ops->decode(pay, pay_len, &p,
+											ctx->group_key_set ? ctx->group_key : NULL,
+											ctx->group_key_set ? sizeof(ctx->group_key) : 0);
+	}
 	if (err != DHAC_PULSE_OK) {
 		return record_decode_error(ctx, err);
 	}
@@ -2219,10 +2493,18 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 	case DHAC_MSG_PROBE_REQ:
 		/* answer with a PROBE_REP */
 		{
-			uint8_t rbuf[DHAC_PULSE_MIN_LEN];
+			uint8_t rbuf[DHAC_PULSE_MAX_LEN];
+			uint8_t sealed[DHAC_SEC_WIRE_MAX];
+			uint8_t ptlv[64];
+			dhac_tlv_builder_t pb;
 			dhac_pulse_fields_t f;
 			size_t rlen;
 			dhac_peer_t *pr = dhac_peer_find_id(ctx, p.f.node_id);
+
+			/* topology identity: always present in every codec-0x30 pulse */
+			dhac_tlv_builder_init(&pb, ptlv, sizeof(ptlv));
+			dhac_tlv_add_topo(&pb, ctx->cfg.topo, ctx->cfg.topo_type);
+			emit_node_tlv(ctx, &pb);
 
 			memset(&f, 0, sizeof(f));
 			f.msg_type = DHAC_MSG_PROBE_REP;
@@ -2233,11 +2515,18 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 			f.ts = now_wall_ms;
 			f.epoch = ctx->epoch;
 			f.role = dhac_state_to_byte(ctx->state);
-			if (pr && dhac_pulse_encode(rbuf, sizeof(rbuf), &f, NULL, 0,
+			if (pr && dhac_pulse_encode(rbuf, sizeof(rbuf), &f, pb.buf, pb.used,
 										ctx->group_key_set ? ctx->group_key : NULL,
 										ctx->group_key_set ? sizeof(ctx->group_key) : 0,
 										&rlen) == 0) {
-				send_to_peer(ctx, pr, rbuf, rlen);
+				size_t wlen;
+				const uint8_t *wire = sec_wrap(ctx, DHAC_SEC_CHANNEL_CLUSTER,
+											   f.msg_type, rbuf, rlen,
+											   sealed, sizeof(sealed), &wlen);
+
+				if (wire) {
+					send_to_peer(ctx, pr, wire, wlen);
+				}
 			}
 		}
 		break;
@@ -2553,6 +2842,7 @@ dhac_ctx_t *dhac_ctx_create(const dhac_config_t *cfg, const dhac_callbacks_t *cb
 
 	dhac_config_derive_keys(cfg, ctx->group_key, &ctx->group_key_set,
 							ctx->observer_key, &ctx->observer_key_set);
+	sec_setup(ctx, 0);
 
 	if (dhac_config_compute_hash(cfg, ctx->cfg_hash)) {
 		ctx->cfg_hash_set = 1;
@@ -2672,6 +2962,8 @@ dhac_err_t dhac_ctx_reload(dhac_ctx_t *ctx, const dhac_config_t *new_cfg,
 				 sizeof(ctx->cfg.observer.security_key));
 	dhac_config_derive_keys(&ctx->cfg, ctx->group_key, &ctx->group_key_set,
 							ctx->observer_key, &ctx->observer_key_set);
+	/* new keys: bump the boot generation so a nonce is never reused */
+	sec_setup(ctx, 1);
 	if (dhac_config_compute_hash(&ctx->cfg, ctx->cfg_hash)) {
 		ctx->cfg_hash_set = 1;
 		dhac_hex_encode(ctx->cfg_hash, 8, ctx->cfg_hash_hex);

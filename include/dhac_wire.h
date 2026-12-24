@@ -22,6 +22,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "dhac_topo.h"
+
 /* ---- envelope ---------------------------------------------------------- */
 
 #define DHAC_PULSE_MAGIC0 'H'
@@ -71,6 +73,22 @@
  * ">= 65535" (same saturation as LOAD.session_limit). Unit is CHANNELS.
  */
 #define DHAC_TLV_SESSIONS        0x0C
+
+/*
+ * 0x0D TOPO: the sender's 16-bit TopoID (dhac_topo.h). Present in EVERY
+ * codec-0x30 pulse (PULSE / OBSERVER_STATE / PROBE_REQ / PROBE_REP), value
+ * big-endian. DHAC_TOPO_INVALID when the node has no configured topology.
+ */
+#define DHAC_TLV_TOPO            0x0D
+
+/*
+ * 0x0E NODE: the sender's identity for observers (az-proxy). Carries
+ *   node_id(4) | uuid(16, binary normalized switchs_uuid) | af(1) | ip(4|16)
+ * with the address the node actually sends from (iface_ip). Non-critical:
+ * peers ignore it; it exists so an external observer can name/address nodes
+ * without its own member table. Used by the codec-0x31 uplink.
+ */
+#define DHAC_TLV_NODE            0x0E
 
 /*
  * DEST sub-items (spec 21.5). A DEST payload carries up to DHAC_DEST_MAX_SUB
@@ -224,6 +242,15 @@ typedef struct dhac_pulse {
 	int has_sessions;      /* SESSIONS TLV present in THIS pulse */
 	uint16_t sessions;     /* session count, 0xFFFF saturated    */
 
+	int has_topo;          /* TOPO TLV present in THIS pulse     */
+	uint16_t topo_id;      /* 16-bit TopoID (dhac_topo.h)        */
+	uint8_t  topo_type;    /* node kind (dhac_topo.h); len==2 => SLOT */
+
+	int has_node;          /* NODE TLV present in THIS pulse     */
+	uint32_t node_claimed_id;      /* node_id echoed in the TLV  */
+	char node_uuid[33];            /* normalized uuid, 32 hex, no dashes */
+	char node_ip[46];              /* sender address as text (af 4/6) */
+
 	int has_dest;
 	dhac_dest_t dest;
 	/*
@@ -314,6 +341,21 @@ int  dhac_tlv_add(dhac_tlv_builder_t *b, uint8_t tag, const void *val, uint16_t 
 int  dhac_tlv_add_u8(dhac_tlv_builder_t *b, uint8_t tag, uint8_t v);
 int  dhac_tlv_add_u16(dhac_tlv_builder_t *b, uint8_t tag, uint16_t v);
 int  dhac_tlv_add_u32(dhac_tlv_builder_t *b, uint8_t tag, uint32_t v);
+
+/*
+ * TOPO TLV (0x0D): 16-bit TopoID + node kind (dhac_topo.h). The value is
+ * topo_id(2, big-endian) | type(1). Returns 0 on success, -1 on bad input
+ * (the builder is left untouched so the caller may skip the TLV).
+ */
+int  dhac_tlv_add_topo(dhac_tlv_builder_t *b, dhac_topo_t topo_id, uint8_t type);
+
+/*
+ * NODE TLV (0x0E): node_id + normalized uuid (32 hex chars, no dashes) + the
+ * textual IPv4 sender address. Returns 0 on success, -1 on bad input (the
+ * builder is left untouched so the caller may skip the TLV).
+ */
+int  dhac_tlv_add_node(dhac_tlv_builder_t *b, uint32_t node_id,
+					   const char *uuid_norm, const char *ip_str);
 
 int dhac_tlv_add_load(dhac_tlv_builder_t *b, const dhac_load_t *l);
 int dhac_tlv_add_dest(dhac_tlv_builder_t *b, const dhac_dest_t *d);

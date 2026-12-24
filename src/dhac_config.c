@@ -136,6 +136,8 @@ void dhac_config_init_defaults(dhac_config_t *c)
 	c->abi_version = DHAC_ABI_VERSION;
 	c->struct_size = (uint32_t)sizeof(dhac_config_t);
 	c->node_mode = DHAC_NODE_MEMBER;
+	c->topo = DHAC_TOPO_INVALID;   /* topology id not configured */
+	c->topo_type = DHAC_TOPO_TYPE_SLOT;   /* default node kind */
 
 	dhac_strlcpy(c->group_name, "default", sizeof(c->group_name));
 	c->port = 4096;

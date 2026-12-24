@@ -94,3 +94,90 @@ A pure **listener** (Kamailio/balancer) sets `observer.listen_only = 1` (and
 — `dhac_ctx_create()` only requires `send_udp` for a `DHAC_NODE_MEMBER`.
 Incoming `OBSERVER_STATE` is pre-filtered by `group_id` before the observer
 table is updated.
+
+## 7. Encrypted wire (v3)
+
+Codec version 3 **is** the encrypted protocol: there is no plaintext pulse on
+the wire. When the library is built with libsodium (`-DDHAC_HAVE_SODIUM`) the
+engine wraps every encoded pulse in an XChaCha20-Poly1305 envelope
+(`include/dhac_secure.h`):
+
+```
+TX:  codec_encode -> [LZ4] -> AEAD      (dhac_wire_seal -> dhac_sec_pack)
+RX:  AEAD -> [LZ4] -> codec_decode      (dhac_wire_open -> dhac_sec_unpack)
+```
+
+The datagram starts with a transport **mux header** (6B, unencrypted):
+
+```
+[0..1] magic      = 0x44 0x48 ("DH")
+[2]    proto_ver  = 0x30 | 0x31 | 0x40 | 0x50   (selects the codec)
+[3]    msg_type   = message kind within the codec
+[4..5] payload_len= bytes following the mux header
+```
+
+Then the AEAD section `key_id | channel | node_id` (3B), the 24-byte nonce
+`self_id | boot(8 BE) | seq(8 BE) | reserved`, the ciphertext
+`ts(8 BE) | flags(1) | orig_len(2 BE) | codec` and a 16-byte tag. The AAD is
+the mux header + the aead header (9 bytes), so `proto_ver`, `msg_type`,
+`key_id` and `channel` are all authenticated (a swapped mux header breaks
+Poly1305). The cluster (channel 0) and observer (channel 1) sockets live in
+separate crypto domains. Only the codec bytes are LZ4-compressed; the
+`COMPRESSED` flag rides in the encrypted `flags` byte.
+
+### Topology identity (TOPO TLV)
+
+Every codec-0x30 pulse carries the sender's 16-bit TopoID
+(`FS<Region:0-F><AZ:0-F><Slot:00-3F>`, `include/dhac_topo.h`) as the **TOPO
+TLV** (`DHAC_TLV_TOPO`, 0x0D), present in PULSE, OBSERVER_STATE, PROBE_REQ and
+PROBE_REP alike. The value is `topo_id(2, big-endian) | type(1)`: the 16-bit
+TopoID followed by a node-kind byte. Set `cfg.topo` with
+`DHAC_TOPO_PACK(region, az, slot)` and `cfg.topo_type` with one of
+`DHAC_TOPO_TYPE_SLOT` (0, a FreeSWITCH slot), `DHAC_TOPO_TYPE_AZ_PROXY` (1) or
+`DHAC_TOPO_TYPE_REGION_PROXY` (2); build the TLV with
+`dhac_tlv_add_topo(b, topo_id, type)`. The decoder exposes `has_topo` /
+`topo_id` / `topo_type`; a legacy two-byte value (no type byte) is accepted and
+read as `DHAC_TOPO_TYPE_SLOT`, so mixed clusters stay compatible.
+`DHAC_TOPO_INVALID` (0xFFFF) means "not configured". The value is a per-node
+property, so it is not part of `CFG_HASH`.
+
+### Node identity (NODE TLV)
+
+Every codec-0x30 pulse also carries the sender's identity as the **NODE TLV**
+(`DHAC_TLV_NODE`, 0x0E, non-critical): `node_id(4) | uuid(16, binary normalized
+switchs_uuid) | af(1) | ip(4|16)`, where the address is the sender's `iface_ip`.
+Build it with `dhac_tlv_add_node(b, node_id, uuid_norm, ip_str)`; the decoder
+exposes `has_node` / `node_claimed_id` / `node_uuid` / `node_ip`. It exists so
+an external observer (az-proxy) can name and address nodes without its own
+member table; peers ignore it. An observer can verify the binding with
+`node_id == first4(SHA-256(uuid))`.
+
+### Multi-codec registry
+
+`proto_ver` selects the codec through `dhac_codec_lookup()` (`include/
+dhac_codec.h`). Today only `0x30` (`dhac_codec3.c/h`, the encrypted TLV pulse) is
+registered; the geo-DR layers `0x31`/`0x4x`/`0x5x` plug in via
+`dhac_codec_register()` with `DHAC_CODEC_F_HAS_OWN_AUTH` + `trailer_len = 32`
+(their own HMAC-SHA256) instead of the shared AEAD envelope. `dhac_compat.h`
+keeps deprecated `dhac_pulse_pack_v3/unpack_v3` facades for older callers.
+
+### Host requirements
+
+- **Keys.** The cluster profile uses the derived `group_key`, the observer
+  profile the `observer_key` (`dhac_config_derive_keys`). A build without
+  libsodium leaves both profiles unused and the engine falls back to a
+  plaintext pulse, so the library still links.
+- **`boot_nonce`.** Supply a **strictly increasing** 64-bit `cfg.boot_nonce`
+  across restarts of the same node (a persisted counter, or wall-clock ms with
+  a persisted tie-breaker). It seeds the boot epoch that is part of the nonce;
+  a receiver treats only a strictly greater sender boot as a real restart and
+  rejects an older one as a previous incarnation. `dhac_ctx_reload()` bumps a
+  generation internally so a re-key never reuses a `(boot, seq)` pair.
+- **Wire id.** Each sender is identified on the wire by a 1-byte id (its
+  member slot; a pure listener takes the top slot). It indexes the per-sender
+  sliding replay window, whose state is committed only after Poly1305 passes
+  (commit-after-auth).
+- **Receive.** `dhac_engine_on_packet()` authenticates and unwraps any datagram
+  whose first byte is the envelope magic; a datagram that is not an envelope is
+  passed through as plaintext (in-process injection / sodium-less builds). The
+  `send_udp` callback forwards the sealed bytes verbatim — no host-side crypto.

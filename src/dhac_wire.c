@@ -20,6 +20,7 @@
 
 #include <string.h>
 #include <ctype.h>
+#include <stdio.h>
 
 /* ------------------------------------------------------------------------- */
 /* Big-endian helpers                                                        */
@@ -246,6 +247,107 @@ int dhac_tlv_add_u32(dhac_tlv_builder_t *b, uint8_t tag, uint32_t v)
 
 	put_u32(tmp, v);
 	return dhac_tlv_add(b, tag, tmp, sizeof(tmp));
+}
+
+/*
+ * TOPO TLV (0x0D): topo_id(2, big-endian) | type(1). Three-byte value; a
+ * receiver tolerant of the legacy two-byte value treats the missing type
+ * byte as DHAC_TOPO_TYPE_SLOT.
+ */
+int dhac_tlv_add_topo(dhac_tlv_builder_t *b, dhac_topo_t topo_id, uint8_t type)
+{
+	uint8_t tmp[3];
+
+	if (!b) {
+		return -1;
+	}
+	put_u16(tmp, (uint16_t)topo_id);
+	tmp[2] = type;
+	return dhac_tlv_add(b, DHAC_TLV_TOPO, tmp, sizeof(tmp));
+}
+
+/* ---- NODE TLV (0x0E) helpers ------------------------------------------- */
+
+static int node_hexval(int c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+/* 32 normalized hex chars -> 16 raw bytes. Returns 0 on success. */
+static int node_uuid_to_bin(const char *hex, uint8_t out[16])
+{
+	int i;
+
+	if (!hex || strlen(hex) != 32) {
+		return -1;
+	}
+	for (i = 0; i < 16; i++) {
+		int hi = node_hexval((unsigned char)hex[i * 2]);
+		int lo = node_hexval((unsigned char)hex[i * 2 + 1]);
+
+		if (hi < 0 || lo < 0) {
+			return -1;
+		}
+		out[i] = (uint8_t)((hi << 4) | lo);
+	}
+	return 0;
+}
+
+/* Dotted-quad IPv4 -> 4 bytes. Returns 0 on success. */
+static int node_parse_ipv4(const char *s, uint8_t out[4])
+{
+	int octet = 0, val = 0, seen = 0;
+
+	if (!s) {
+		return -1;
+	}
+	for (; *s; s++) {
+		if (*s >= '0' && *s <= '9') {
+			val = val * 10 + (*s - '0');
+			if (val > 255) {
+				return -1;
+			}
+			seen = 1;
+		} else if (*s == '.') {
+			if (!seen || octet >= 3) {
+				return -1;
+			}
+			out[octet++] = (uint8_t)val;
+			val = 0;
+			seen = 0;
+		} else {
+			return -1;
+		}
+	}
+	if (!seen || octet != 3) {
+		return -1;
+	}
+	out[octet] = (uint8_t)val;
+	return 0;
+}
+
+int dhac_tlv_add_node(dhac_tlv_builder_t *b, uint32_t node_id,
+					  const char *uuid_norm, const char *ip_str)
+{
+	uint8_t tmp[25];
+	uint8_t ip4[4];
+
+	if (!b || !uuid_norm || !ip_str) {
+		return -1;
+	}
+	if (node_uuid_to_bin(uuid_norm, tmp + 4) != 0) {
+		return -1;
+	}
+	if (node_parse_ipv4(ip_str, ip4) != 0) {
+		return -1;
+	}
+	put_u32(tmp, node_id);
+	tmp[20] = 4;                     /* addr family: IPv4 */
+	memcpy(tmp + 21, ip4, 4);
+	return dhac_tlv_add(b, DHAC_TLV_NODE, tmp, sizeof(tmp));
 }
 
 int dhac_tlv_add_load(dhac_tlv_builder_t *b, const dhac_load_t *l)
@@ -539,6 +641,8 @@ static int tlv_known(uint8_t base)
 	case DHAC_TLV_CMD:
 	case DHAC_TLV_CMD_ACK:
 	case DHAC_TLV_SESSIONS:
+	case DHAC_TLV_TOPO:
+	case DHAC_TLV_NODE:
 		return 1;
 	default:
 		return 0;
@@ -706,6 +810,45 @@ static dhac_pulse_err_t parse_map_view(dhac_pulse_t *p, const uint8_t *v, uint16
 	return DHAC_PULSE_OK;
 }
 
+static dhac_pulse_err_t parse_node(dhac_pulse_t *p, const uint8_t *v, uint16_t l)
+{
+	static const char hx[] = "0123456789abcdef";
+	uint8_t af;
+	size_t alen;
+	int i;
+
+	if (l < 21) {
+		return DHAC_PULSE_E_TLV;
+	}
+	af = v[20];
+	alen = (af == 4) ? 4 : (af == 6) ? 16 : 0;
+	if (alen == 0 || (size_t)l < 21 + alen) {
+		return DHAC_PULSE_E_TLV;
+	}
+
+	p->node_claimed_id = get_u32(v);
+	for (i = 0; i < 16; i++) {
+		p->node_uuid[i * 2] = hx[v[4 + i] >> 4];
+		p->node_uuid[i * 2 + 1] = hx[v[4 + i] & 0x0f];
+	}
+	p->node_uuid[32] = '\0';
+
+	if (af == 4) {
+		snprintf(p->node_ip, sizeof(p->node_ip), "%u.%u.%u.%u",
+				 v[21], v[22], v[23], v[24]);
+	} else {
+		int pos = 0;
+
+		p->node_ip[0] = '\0';
+		for (i = 0; i < 16 && pos < (int)sizeof(p->node_ip) - 6; i += 2) {
+			pos += snprintf(p->node_ip + pos, sizeof(p->node_ip) - (size_t)pos,
+							"%s%02x%02x", i ? ":" : "", v[21 + i], v[21 + i + 1]);
+		}
+	}
+	p->has_node = 1;
+	return DHAC_PULSE_OK;
+}
+
 static dhac_pulse_err_t parse_recoverys_from(dhac_pulse_t *p,
 											 const uint8_t *v, uint16_t l)
 {
@@ -807,6 +950,25 @@ static dhac_pulse_err_t parse_tlv(dhac_pulse_t *p, const uint8_t *v, size_t len)
 				}
 				p->sessions = get_u16(val);
 				p->has_sessions = 1;
+			}
+			break;
+		case DHAC_TLV_TOPO:
+			if (!p->has_topo) {
+				if (l < 2) {
+					return DHAC_PULSE_E_TLV;
+				}
+				p->topo_id = get_u16(val);
+				/* legacy two-byte TOPO (no type): treat as a slot node */
+				p->topo_type = (l >= 3) ? val[2] : DHAC_TOPO_TYPE_SLOT;
+				p->has_topo = 1;
+			}
+			break;
+		case DHAC_TLV_NODE:
+			if (!p->has_node) {
+				dhac_pulse_err_t e = parse_node(p, val, l);
+				if (e != DHAC_PULSE_OK) {
+					return e;
+				}
 			}
 			break;
 		case DHAC_TLV_DEST:

@@ -722,6 +722,14 @@ static void fd_tick(dhac_ctx_t *ctx)
 								DHAC_STATE_UNKNOWN, DHAC_STATE_UNKNOWN,
 								peer->node_uuid, peer->node_id, "stable");
 			} else if (!was_alive) {
+				/*
+				 * The node came back: clear the recovery latch so a LATER
+				 * death of the same node triggers a fresh declaration. This
+				 * used to happen only in the anti-flapping branches, which
+				 * left a normally-recovered node permanently un-handled.
+				 */
+				peer->mk_handled = 0;
+				peer->maint_recovery_needed = 0;
 				dhac_log(ctx, DHAC_LOG_INFO, "node %s is alive again",
 						 peer->node_uuid);
 				dhac_fire_event(ctx, DHAC_EV_NODE_ALIVE,
@@ -1073,6 +1081,16 @@ static void hs_tick(dhac_ctx_t *ctx)
 			dhac_set_state(ctx, DHAC_STATE_QUARANTINE, assignment.hash);
 		} else if (ctx->maint_intent) {
 			dhac_set_state(ctx, DHAC_STATE_MAINTENANCE, assignment.hash);
+		} else if (ctx->state == DHAC_STATE_MASTER ||
+				   ctx->state == DHAC_STATE_PROPOSED_MASTER) {
+			/*
+			 * Split-brain guard: a node that lost quorum MUST NOT keep acting
+			 * as MASTER. Otherwise the minority partition keeps its MASTERs
+			 * (and, via mk_declare_tick, declares the majority's live MASTERs
+			 * dead and launches takeover of their sessions). Demote to SLAVE
+			 * until quorum returns.
+			 */
+			dhac_set_state(ctx, DHAC_STATE_SLAVE, ctx->hs.committed_hash);
 		}
 		return;
 	}
@@ -1249,10 +1267,16 @@ static void dead_master_tick(dhac_ctx_t *ctx)
 
 		dm->pulse_count++;
 		if ((uint64_t)dm->pulse_count * hb > ttl) {
-			/* safety fuse: drop the marker (single -> finish, multi -> withdraw) */
-			if (dm->type == DHAC_TLV_RECOVERY_FROM) {
-				ctx->mk.finish_left = DHAC_FINISH_PULSES;
-			}
+			/*
+			 * Safety fuse: drop a stuck marker so it cannot block a later
+			 * death of the same node. This is NOT a completion signal -- the
+			 * recovery may still be in progress -- so do NOT arm
+			 * RECOVERY_FINISH here. Completion is signalled explicitly by the
+			 * host through dhac_ctx_recovery_done().
+			 */
+			dhac_log(ctx, DHAC_LOG_WARNING,
+					 "recovery marker for %s expired (takeover-ttl=%llums); dropped",
+					 dm->uuid, (unsigned long long)ttl);
 			memmove(&ctx->dead_masters[i], &ctx->dead_masters[i + 1],
 					(size_t)(ctx->dead_master_count - i - 1) *
 					sizeof(dhac_dead_master_t));
@@ -1260,6 +1284,34 @@ static void dead_master_tick(dhac_ctx_t *ctx)
 			i--;
 		}
 	}
+}
+
+/*
+	* Host-driven recovery completion: remove the marker for `uuid` and, for a
+	* single (RECOVERY_FROM) recovery, arm the RECOVERY_FINISH burst. Called when
+	* the host's takeover actually finishes (e.g. takeover_done). A no-op for an
+	* unknown uuid.
+	*/
+void dhac_ctx_recovery_done(dhac_ctx_t *ctx, const char *uuid)
+{
+	int idx;
+
+	if (!ctx || DHAC_ZSTR(uuid)) {
+		return;
+	}
+	idx = dead_master_find(ctx, uuid);
+	if (idx < 0) {
+		return;
+	}
+	if (ctx->dead_masters[idx].type == DHAC_TLV_RECOVERY_FROM) {
+		ctx->mk.finish_left = DHAC_FINISH_PULSES;
+	}
+	dhac_log(ctx, DHAC_LOG_NOTICE,
+			 "recovery of %s completed; marker cleared and finish armed", uuid);
+	memmove(&ctx->dead_masters[idx], &ctx->dead_masters[idx + 1],
+			(size_t)(ctx->dead_master_count - idx - 1) *
+			sizeof(dhac_dead_master_t));
+	ctx->dead_master_count--;
 }
 
 /* formulaV2 quota for a dead MASTER over the local metrics + alive peers */
@@ -1467,6 +1519,14 @@ static void mk_declare_tick(dhac_ctx_t *ctx)
 	if (ctx->state != DHAC_STATE_MASTER) {
 		return;
 	}
+	/*
+	 * Split-brain guard: never declare recoveries without quorum. A minority
+	 * MASTER would otherwise see the majority's live MASTERs as unreachable,
+	 * declare them dead and launch takeover of their sessions.
+	 */
+	if (!dhac_quorum_ok(ctx)) {
+		return;
+	}
 
 	for (i = 0; i < ctx->peer_count; i++) {
 		dhac_peer_t *peer = &ctx->peers[i];
@@ -1576,7 +1636,12 @@ static void mk_wait_tick(dhac_ctx_t *ctx)
 		if (!peer->alive) {
 			continue;
 		}
-		if (!strcmp(peer->mk_from, self)) {
+		/*
+		 * A non-empty mk_from means THIS peer carries a recovery marker that
+		 * addresses our node_id, i.e. it is recovering US. Comparing it with
+		 * our own uuid (as before) never matched, so the gate never engaged.
+		 */
+		if (peer->mk_from[0] != '\0') {
 			if (!single_seen) {
 				dhac_strlcpy(single, peer->node_uuid, sizeof(single));
 			}
@@ -2460,6 +2525,24 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 		}
 	}
 
+	/*
+	 * CFG_HASH check: a peer advertising a different configuration is running
+	 * a different cluster profile. Log it once per peer (a rolling reload is a
+	 * transient, so it is not fatal, but the operator must see the divergence).
+	 */
+	if (p.has_cfg_hash && ctx->cfg_hash_set &&
+		memcmp(p.cfg_hash, ctx->cfg_hash, 8) != 0) {
+		dhac_peer_t *cp = dhac_peer_find_id(ctx, p.f.node_id);
+
+		if (cp && !cp->cfg_mismatch) {
+			cp->cfg_mismatch = 1;
+			dhac_log(ctx, DHAC_LOG_WARNING,
+					 "node %08x advertises a different CFG_HASH (local=%s); "
+					 "possible configuration divergence",
+					 p.f.node_id, ctx->cfg_hash_hex);
+		}
+	}
+
 	/* skew check (wall-clock domain) */
 	if (ctx->cfg.skew_bound > 0 && now_wall_ms) {
 		int64_t delta = (int64_t)now_wall_ms - (int64_t)p.f.ts;
@@ -2471,6 +2554,15 @@ dhac_pkt_status_t dhac_engine_on_packet(dhac_ctx_t *ctx, int channel,
 			ctx->stats.stale_ts++;
 			dhac_fire_event(ctx, DHAC_EV_SKEW, DHAC_STATE_UNKNOWN,
 							DHAC_STATE_UNKNOWN, NULL, p.f.node_id, "skew");
+			/*
+			 * Hard clock divergence: beyond skew_safe_mode the node parks in
+			 * SAFE_MODE instead of silently dropping every packet, so the
+			 * operator sees a definite failure rather than a mute node.
+			 */
+			if (ctx->cfg.skew_safe_mode > 0 &&
+				delta > ctx->cfg.skew_safe_mode) {
+				dhac_ctx_set_safe_mode(ctx, "clock-skew");
+			}
 			return DHAC_PKT_DROP_SKEW;
 		}
 	}
@@ -2955,6 +3047,32 @@ dhac_err_t dhac_ctx_reload(dhac_ctx_t *ctx, const dhac_config_t *new_cfg,
 				break;
 			}
 		}
+	}
+	/*
+	 * Drop peers that are no longer configured members. Otherwise a member
+	 * removed by the reload keeps showing in the view / status forever.
+	 */
+	{
+		int w = 0;
+
+		for (i = 0; i < ctx->peer_count; i++) {
+			dhac_peer_t *peer = &ctx->peers[i];
+			int in_new = 0, j;
+
+			for (j = 0; j < ctx->cfg.member_count; j++) {
+				if (!strcmp(peer->node_uuid, ctx->cfg.members[j].node_uuid)) {
+					in_new = 1;
+					break;
+				}
+			}
+			if (in_new) {
+				if (w != i) {
+					ctx->peers[w] = ctx->peers[i];
+				}
+				w++;
+			}
+		}
+		ctx->peer_count = w;
 	}
 	dhac_strlcpy(ctx->cfg.security_key, new_cfg->security_key,
 				 sizeof(ctx->cfg.security_key));

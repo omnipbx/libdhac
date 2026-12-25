@@ -105,7 +105,22 @@ DHAC_1.3 {
 		dhac_mux_write;
 		dhac_mux_parse;
 		dhac_codec3_ops;
+} DHAC_1.2;
+
+/*
+	* Topology/node TLV builders (dhac_wire.h), host-driven recovery completion
+	* (dhac.h) and the secure-profile proto setter (dhac_secure.h). Additive:
+	* existing consumers keep resolving the DHAC_1.0..1.3 symbols; these four
+	* functions are versioned DHAC_1.4. `local: *;` lives in the newest node so
+	* internals stay hidden.
+	*/
+DHAC_1.4 {
+	global:
+		dhac_tlv_add_node;
+		dhac_tlv_add_topo;
+		dhac_ctx_recovery_done;
+		dhac_sec_profile_set_proto;
 
 	local:
 		*;
-} DHAC_1.2;
+} DHAC_1.3;

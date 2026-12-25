@@ -190,6 +190,9 @@ typedef struct dhac_peer {
 
 	int maint_recovery_needed;
 
+	/* set once when a peer's CFG_HASH differs from ours (log throttle) */
+	int cfg_mismatch;
+
 	uint32_t hs_state;
 	char hs_assignment[DHAC_HASH_HEX_LEN];
 	char hs_view[DHAC_HASH_HEX_LEN];

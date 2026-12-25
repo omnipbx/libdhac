@@ -1,3 +1,46 @@
+libdhac (1.1.0-5) unstable; urgency=medium
+
+  * build: fix the linker version script (dhac.map). Three public symbols added
+    after the DHAC_1.3 node were never listed in a `global:` block, so `local:
+    *;` hid them and the shared object did not export them. This broke any host
+    linking them at load time -- most visibly
+    "mod_handoff_cluster.so: undefined symbol: dhac_ctx_recovery_done" at dlopen.
+    A new inherited node DHAC_1.4 now exports dhac_ctx_recovery_done,
+    dhac_tlv_add_node, dhac_tlv_add_topo and dhac_sec_profile_set_proto (the
+    last was also missing from the map since the encrypted-v3 node). Verified
+    with `nm -D`: all four are now T@@DHAC_1.4.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Thu, 25 Dec 2026 19:10:00 +0300
+
+libdhac (1.1.0-4) unstable; urgency=medium
+
+  * core: quorum and split-brain hardening. hs_tick now DEMOTES a node that
+    lost quorum out of MASTER/PROPOSED_MASTER (to SLAVE) instead of only
+    flagging the handshake state, and mk_declare_tick refuses to declare any
+    recovery without quorum -- a minority partition can no longer keep acting
+    as MASTER and launch takeover of the majority's live sessions.
+  * core: mk_handled is now cleared when a peer recovers NORMALLY (not only in
+    the anti-flapping branches), so a later death of the same node triggers a
+    fresh recovery declaration.
+  * core: the rejoin gate compares a non-empty peer->mk_from (the peer is
+    recovering US) instead of comparing it with our own uuid, which never
+    matched; the gate now engages.
+  * core: the takeover_ttl fuse only DROPS a stuck marker; it no longer arms
+    RECOVERY_FINISH (which used to fire ~1s in, even while a session transfer
+    was still running). Completion is signalled explicitly by the new
+    dhac_ctx_recovery_done(ctx, uuid) API, called by the host on takeover_done.
+  * core: received CFG_HASH is now compared with the local one and a mismatch
+    is logged once per peer (configuration-divergence diagnostic).
+  * core: skew beyond skew_safe_mode now parks the node in SAFE_MODE instead of
+    silently dropping every packet.
+  * core: reload drops peers that are no longer configured members (they used
+    to linger in the peer table / status forever).
+  * host guidance: the wire 1-byte sender slot is the member's index in the
+    configured list; hosts must keep a STABLE member order (append new members)
+    so a rolling reload does not shift slots and make nodes reject each other.
+
+ -- Anatoliy Filippov <error.email@mail.ru>  Thu, 25 Dec 2026 13:00:00 +0300
+
 libdhac (1.1.0-3) unstable; urgency=medium
 
   * topo: the TOPO TLV (0x0D) now carries a node kind byte after the 16-bit

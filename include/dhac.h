@@ -526,6 +526,18 @@ void dhac_ctx_set_maintenance(dhac_ctx_t *ctx, int intent);
 void dhac_ctx_set_quarantine(dhac_ctx_t *ctx, int intent, const char *reason);
 void dhac_ctx_set_safe_mode(dhac_ctx_t *ctx, const char *reason);
 
+/*
+ * Signal that a recovery the engine announced (on_failover_consider /
+ * on_recovery_batch) has actually COMPLETED. The host calls this when its
+ * takeover finishes (e.g. mod_handoff_takeover's takeover_done). It removes the
+ * engine's dead-master marker for `uuid` and, for a single (RECOVERY_FROM)
+ * recovery, arms the RECOVERY_FINISH burst so the rejoin gate can settle.
+ *
+ * This is the ONLY completion signal: the takeover_ttl fuse is a pure safety
+ * net (it drops a stuck marker) and never declares a successful finish.
+ */
+void dhac_ctx_recovery_done(dhac_ctx_t *ctx, const char *uuid);
+
 /* Getters for CLI status / RPC / monitoring */
 dhac_state_t dhac_ctx_get_state(const dhac_ctx_t *ctx);
 uint32_t    dhac_ctx_get_epoch(const dhac_ctx_t *ctx);

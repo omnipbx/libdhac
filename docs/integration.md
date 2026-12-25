@@ -161,6 +161,37 @@ registered; the geo-DR layers `0x31`/`0x4x`/`0x5x` plug in via
 (their own HMAC-SHA256) instead of the shared AEAD envelope. `dhac_compat.h`
 keeps deprecated `dhac_pulse_pack_v3/unpack_v3` facades for older callers.
 
+### Cluster correctness invariants
+
+- **Quorum first.** A node that loses quorum is demoted out of MASTER, and the
+  engine never declares a recovery without quorum (`hs_tick`, `mk_declare_tick`),
+  so a minority partition cannot split-brain or take over the majority's live
+  sessions.
+- **Recovery completion is explicit.** `takeover_ttl` only drops a stuck marker
+  (safety fuse); a successful finish is signalled by the host through
+  `dhac_ctx_recovery_done(ctx, uuid)` (called on takeover_done). The engine then
+  arms `RECOVERY_FINISH`. The fuse never declares a successful finish.
+- **Stable member order.** The 1-byte wire sender slot is the member's index in
+  `cfg.members[]`; hosts MUST append new members (keep the file order) so a
+  rolling reload does not shift existing slots -- a shift makes nodes reject
+  each other's packets as "from self".
+- **CFG_HASH is checked on receive** (a mismatch is logged once per peer), and
+  `skew_safe_mode` parks the node in SAFE_MODE on a hard clock divergence
+  instead of silently dropping every packet.
+
+### Symbol visibility (version script)
+
+The shared object is linked with `-Wl,--version-script,dhac.map`, so **only the
+symbols listed in a `global:` block are exported**; the newest node ends with
+`local: *;`, which hides everything else. Any function that is part of the
+public API (declared in `include/*.h`) must therefore be named in `dhac.map` or
+hosts will fail to resolve it at `dlopen` time. Version nodes are additive and
+inherited (`DHAC_1.0` → `DHAC_1.1` → … → `DHAC_1.4`); new public symbols are
+appended to the newest node. This is easy to miss because `make check` links the
+static archive (every symbol visible) and a `--syntax-only` pass does not link
+at all — neither observes the exported surface. After a release, confirm with
+`nm -D libdhac.so.1.0.0 | grep <sym>`.
+
 ### Host requirements
 
 - **Keys.** The cluster profile uses the derived `group_key`, the observer
